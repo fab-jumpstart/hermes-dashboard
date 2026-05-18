@@ -106,6 +106,7 @@ export interface UiState {
   inlineDiffs: boolean
   mouseTracking: boolean
   sections: SectionVisibility
+  sidebarMode: boolean
   showCost: boolean
   showReasoning: boolean
   indicatorStyle: IndicatorStyle

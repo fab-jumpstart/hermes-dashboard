@@ -70,6 +70,7 @@ export const zh: Translations = {
       chat: "对话",
       config: "配置",
       cron: "定时任务",
+      codes: "Codes",
       documentation: "文档",
       keys: "密钥",
       logs: "日志",

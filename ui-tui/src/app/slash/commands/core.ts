@@ -512,6 +512,29 @@ export const coreCommands: SlashCommand[] = [
   },
 
   {
+    help: 'toggle activity sidebar (right panel) [on|off|toggle]',
+    name: 'sidebar',
+    run: (arg, ctx) => {
+      const current = ctx.ui.sidebarMode
+      const mode = arg.trim().toLowerCase()
+
+      const next =
+        !mode || mode === 'toggle' ? !current :
+        mode === 'on' || mode === 'true' || mode === '1' ? true :
+        mode === 'off' || mode === 'false' || mode === '0' ? false :
+        null
+
+      if (next === null) {
+        return ctx.transcript.sys('usage: /sidebar [on|off|toggle]')
+      }
+
+      patchUiState({ sidebarMode: next })
+      ctx.gateway.rpc<ConfigSetResponse>('config.set', { key: 'sidebar', value: next ? 'on' : 'off' }).catch(() => {})
+      queueMicrotask(() => ctx.transcript.sys(`sidebar ${next ? 'on' : 'off'}`))
+    }
+  },
+
+  {
     help: 'inspect or enqueue a message',
     name: 'queue',
     run: (arg, ctx) => {

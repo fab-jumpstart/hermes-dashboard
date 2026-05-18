@@ -154,6 +154,41 @@ export const api = {
   deleteCronJob: (id: string) =>
     fetchJSON<{ ok: boolean }>(`/api/cron/jobs/${id}`, { method: "DELETE" }),
 
+  // Codes — task queue
+  listCodeTasks: (status?: string) => {
+    const qs = status ? `?status=${encodeURIComponent(status)}` : "";
+    return fetchJSON<CodeTask[]>(`/api/codes/tasks${qs}`);
+  },
+  getCodeTask: (id: string) =>
+    fetchJSON<CodeTask>(`/api/codes/tasks/${encodeURIComponent(id)}`),
+  createCodeTask: (body: { title: string; description?: string }) =>
+    fetchJSON<CodeTask>("/api/codes/tasks", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  updateCodeTask: (
+    id: string,
+    updates: Partial<
+      Pick<CodeTask, "title" | "description" | "status" | "result">
+    >,
+  ) =>
+    fetchJSON<CodeTask>(`/api/codes/tasks/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ updates }),
+    }),
+  deleteCodeTask: (id: string) =>
+    fetchJSON<{ ok: boolean }>(`/api/codes/tasks/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
+  reorderCodeTasks: (taskIds: string[]) =>
+    fetchJSON<CodeTask[]>("/api/codes/tasks/reorder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ task_ids: taskIds }),
+    }),
+
   // Profiles (minimal)
   getProfiles: () =>
     fetchJSON<{ profiles: ProfileInfo[] }>("/api/profiles"),
@@ -564,6 +599,17 @@ export interface CronJob {
   last_run_at?: string | null;
   next_run_at?: string | null;
   last_error?: string | null;
+}
+
+export interface CodeTask {
+  id: string;
+  title: string;
+  description: string;
+  status: "pending" | "in_progress" | "completed" | "cancelled";
+  created_at: string;
+  completed_at: string | null;
+  session_id: string | null;
+  result: string | null;
 }
 
 export interface SkillInfo {

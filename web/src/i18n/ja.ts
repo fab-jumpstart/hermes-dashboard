@@ -71,6 +71,7 @@ export const ja: Translations = {
       chat: "チャット",
       config: "設定",
       cron: "Cron",
+      codes: "Codes",
       documentation: "ドキュメント",
       keys: "キー",
       logs: "ログ",

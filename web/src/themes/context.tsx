@@ -61,7 +61,7 @@ function paletteVars(palette: ThemePalette): Record<string, string> {
 const DENSITY_MULTIPLIERS: Record<ThemeDensity, string> = {
   compact: "0.85",
   comfortable: "1",
-  spacious: "1.2",
+  spacious: "1.25",
 };
 
 function typographyVars(typo: ThemeTypography): Record<string, string> {
@@ -306,7 +306,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   /** Name of the currently active theme (built-in id or user YAML name). */
   const [themeName, setThemeName] = useState<string>(() => {
     if (typeof window === "undefined") return "default";
-    return window.localStorage.getItem(STORAGE_KEY) ?? "default";
+    const stored = window.localStorage.getItem(STORAGE_KEY);
+    return stored && BUILTIN_THEMES[stored] ? stored : "default";
   });
 
   /** All selectable themes (shown in the picker). Starts with just the

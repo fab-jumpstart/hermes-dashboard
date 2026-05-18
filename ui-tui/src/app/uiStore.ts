@@ -18,6 +18,7 @@ const buildUiState = (): UiState => ({
   inlineDiffs: true,
   mouseTracking: MOUSE_TRACKING,
   sections: {},
+  sidebarMode: false,
   showCost: false,
   showReasoning: false,
   sid: null,

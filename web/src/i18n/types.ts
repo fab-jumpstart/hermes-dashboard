@@ -87,6 +87,7 @@ export interface Translations {
       chat: string;
       config: string;
       cron: string;
+      codes: string;
       documentation: string;
       keys: string;
       logs: string;

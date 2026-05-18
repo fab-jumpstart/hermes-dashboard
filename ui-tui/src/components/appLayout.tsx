@@ -27,6 +27,7 @@ import { MessageLine } from './messageLine.js'
 import { QueuedMessages } from './queuedMessages.js'
 import { LiveTodoPanel, StreamingAssistant } from './streamingAssistant.js'
 import { TextInput, type TextInputMouseApi } from './textInput.js'
+import { ActivitySidebar } from './activitySidebar.js'
 
 const PromptPrefix = memo(function PromptPrefix({
   bold = false,
@@ -397,9 +398,16 @@ export const AppLayout = memo(function AppLayout({
               <AgentsOverlayPane />
             </PerfPane>
           ) : (
-            <PerfPane id="transcript">
-              <TranscriptPane actions={actions} composer={composer} progress={progress} transcript={transcript} />
-            </PerfPane>
+            <>
+              <PerfPane id="transcript">
+                <TranscriptPane actions={actions} composer={composer} progress={progress} transcript={transcript} />
+              </PerfPane>
+              {ui.sidebarMode && (
+                <PerfPane id="sidebar">
+                  <ActivitySidebar cols={composer.cols} />
+                </PerfPane>
+              )}
+            </>
           )}
         </Box>
 

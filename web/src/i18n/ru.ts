@@ -71,6 +71,7 @@ export const ru: Translations = {
       chat: "Чат",
       config: "Конфигурация",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Документация",
       keys: "Ключи",
       logs: "Журналы",

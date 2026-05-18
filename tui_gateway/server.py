@@ -1377,6 +1377,7 @@ def _session_info(agent) -> dict:
     service_tier = getattr(agent, "service_tier", None) or ""
     info: dict = {
         "model": getattr(agent, "model", ""),
+        "session_key": getattr(agent, "session_id", "") or "",
         "reasoning_effort": reasoning_effort,
         "service_tier": service_tier,
         "fast": service_tier == "priority",
@@ -2141,6 +2142,7 @@ def _(rid, params: dict) -> dict:
             "session_id": sid,
             "info": {
                 "model": _resolve_model(),
+                "session_key": key,
                 "tools": {},
                 "skills": {},
                 "cwd": os.getenv("TERMINAL_CWD", os.getcwd()),

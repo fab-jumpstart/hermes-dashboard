@@ -148,6 +148,44 @@ def _require_token(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
 
+_CHAT_UPLOAD_IMAGE_EXTENSIONS: frozenset = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tiff", ".tif", ".heic",
+})
+_CHAT_UPLOAD_AUDIO_EXTENSIONS: frozenset = frozenset({
+    ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac", ".webm",
+})
+
+
+def _chat_upload_limit_bytes() -> int:
+    """Maximum accepted chat attachment size, defaulting to 50 MB."""
+    raw = os.environ.get("HERMES_DASHBOARD_UPLOAD_LIMIT_MB", "50")
+    try:
+        mb = max(1, min(500, int(raw)))
+    except Exception:
+        mb = 50
+    return mb * 1024 * 1024
+
+
+def _safe_chat_upload_filename(raw_name: str) -> str:
+    decoded = urllib.parse.unquote(raw_name or "").replace("\x00", "")
+    name = Path(decoded).name.strip() or "attachment"
+    cleaned = "".join(
+        ch if (ch.isalnum() or ch in {" ", ".", "-", "_", "(", ")", "[", "]", "@"}) else "_"
+        for ch in name
+    ).strip(" .")
+    return (cleaned or "attachment")[:180]
+
+
+def _chat_upload_kind(filename: str, content_type: str) -> str:
+    ctype = (content_type or "").split(";", 1)[0].strip().lower()
+    suffix = Path(filename).suffix.lower()
+    if ctype.startswith("image/") or suffix in _CHAT_UPLOAD_IMAGE_EXTENSIONS:
+        return "image"
+    if ctype.startswith("audio/") or suffix in _CHAT_UPLOAD_AUDIO_EXTENSIONS:
+        return "audio"
+    return "file"
+
+
 # Accepted Host header values for loopback binds. DNS rebinding attacks
 # point a victim browser at an attacker-controlled hostname (evil.test)
 # which resolves to 127.0.0.1 after a TTL flip — bypassing same-origin
@@ -297,7 +335,7 @@ _SCHEMA_OVERRIDES: Dict[str, Dict[str, Any]] = {
     "dashboard.theme": {
         "type": "select",
         "description": "Web dashboard visual theme",
-        "options": ["default", "midnight", "ember", "mono", "cyberpunk", "rose"],
+        "options": ["default"],
     },
     "display.resume_display": {
         "type": "select",
@@ -637,6 +675,53 @@ async def get_status():
         "gateway_exit_reason": gateway_exit_reason,
         "gateway_updated_at": gateway_updated_at,
         "active_sessions": active_sessions,
+    }
+
+
+@app.post("/api/chat/uploads")
+async def upload_chat_attachment(request: Request):
+    """Store a dashboard chat attachment under the local Hermes home."""
+    limit = _chat_upload_limit_bytes()
+    length = request.headers.get("content-length")
+    if length:
+        try:
+            if int(length) > limit:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Attachment exceeds {limit // (1024 * 1024)} MB",
+                )
+        except ValueError:
+            pass
+
+    body = await request.body()
+    if not body:
+        raise HTTPException(status_code=400, detail="Empty attachment")
+    if len(body) > limit:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Attachment exceeds {limit // (1024 * 1024)} MB",
+        )
+
+    raw_name = request.headers.get("x-hermes-filename") or "attachment"
+    filename = _safe_chat_upload_filename(raw_name)
+    content_type = (
+        request.headers.get("content-type") or "application/octet-stream"
+    ).split(";", 1)[0].strip() or "application/octet-stream"
+
+    upload_dir = get_hermes_home() / "uploads" / "chat" / time.strftime("%Y%m%d")
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    stored_name = f"{time.strftime('%H%M%S')}_{secrets.token_hex(4)}_{filename}"
+    path = upload_dir / stored_name
+    path.write_bytes(body)
+
+    return {
+        "ok": True,
+        "name": filename,
+        "stored_name": stored_name,
+        "path": str(path),
+        "size": len(body),
+        "content_type": content_type,
+        "kind": _chat_upload_kind(filename, content_type),
     }
 
 
@@ -2602,6 +2687,75 @@ async def delete_cron_job(job_id: str):
 
 
 # ---------------------------------------------------------------------------
+# Codes — task queue endpoints
+# ---------------------------------------------------------------------------
+
+
+class CodeTaskCreate(BaseModel):
+    title: str
+    description: str = ""
+
+
+class CodeTaskUpdate(BaseModel):
+    updates: dict
+
+
+class CodeTaskReorder(BaseModel):
+    task_ids: list[str]
+
+
+@app.get("/api/codes/tasks")
+async def list_code_tasks(status: str = ""):
+    from hermes_cli.code_tasks import list_tasks  # noqa: F811
+
+    return list_tasks(status=status or None)
+
+
+@app.get("/api/codes/tasks/{task_id}")
+async def get_code_task(task_id: str):
+    from hermes_cli.code_tasks import get_task  # noqa: F811
+
+    task = get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+@app.post("/api/codes/tasks")
+async def create_code_task(body: CodeTaskCreate):
+    from hermes_cli.code_tasks import create_task  # noqa: F811
+
+    return create_task(title=body.title, description=body.description)
+
+
+@app.put("/api/codes/tasks/{task_id}")
+async def update_code_task(task_id: str, body: CodeTaskUpdate):
+    from hermes_cli.code_tasks import update_task  # noqa: F811
+
+    task = update_task(task_id, body.updates)
+    if not task:
+        raise HTTPException(status_code=404, detail="Task not found")
+    return task
+
+
+@app.delete("/api/codes/tasks/{task_id}")
+async def delete_code_task(task_id: str):
+    from hermes_cli.code_tasks import delete_task  # noqa: F811
+
+    if not delete_task(task_id):
+        raise HTTPException(status_code=404, detail="Task not found")
+    return {"ok": True}
+
+
+@app.post("/api/codes/tasks/reorder")
+async def reorder_code_tasks(body: CodeTaskReorder):
+    """Reorder tasks: the given task_ids become the first entries in order."""
+    from hermes_cli.code_tasks import reorder_tasks  # noqa: F811
+
+    return reorder_tasks(body.task_ids)
+
+
+# ---------------------------------------------------------------------------
 # Profile management endpoints (minimal — list/create/rename/delete + SOUL.md)
 # ---------------------------------------------------------------------------
 
@@ -3609,13 +3763,7 @@ def mount_spa(application: FastAPI):
 # Built-in dashboard themes — label + description only.  The actual color
 # definitions live in the frontend (web/src/themes/presets.ts).
 _BUILTIN_DASHBOARD_THEMES = [
-    {"name": "default",       "label": "Hermes Teal",         "description": "Classic dark teal — the canonical Hermes look"},
-    {"name": "default-large", "label": "Hermes Teal (Large)", "description": "Hermes Teal with bigger fonts and roomier spacing"},
-    {"name": "midnight",      "label": "Midnight",            "description": "Deep blue-violet with cool accents"},
-    {"name": "ember",     "label": "Ember",          "description": "Warm crimson and bronze — forge vibes"},
-    {"name": "mono",      "label": "Mono",           "description": "Clean grayscale — minimal and focused"},
-    {"name": "cyberpunk", "label": "Cyberpunk",      "description": "Neon green on black — matrix terminal"},
-    {"name": "rose",      "label": "Rosé",           "description": "Soft pink and warm ivory — easy on the eyes"},
+    {"name": "default", "label": "Jumpstart Navy", "description": "Jumpstart dashboard with navy navigation and light surfaces"},
 ]
 
 
@@ -3867,22 +4015,12 @@ async def get_dashboard_themes():
     """
     config = load_config()
     active = cfg_get(config, "dashboard", "theme", default="default")
-    user_themes = _discover_user_themes()
-    seen = set()
+    builtin_names = {t["name"] for t in _BUILTIN_DASHBOARD_THEMES}
+    if active not in builtin_names:
+        active = "default"
     themes = []
     for t in _BUILTIN_DASHBOARD_THEMES:
-        seen.add(t["name"])
         themes.append(t)
-    for t in user_themes:
-        if t["name"] in seen:
-            continue
-        themes.append({
-            "name": t["name"],
-            "label": t["label"],
-            "description": t["description"],
-            "definition": t,
-        })
-        seen.add(t["name"])
     return {"themes": themes, "active": active}
 
 
@@ -3893,12 +4031,14 @@ class ThemeSetBody(BaseModel):
 @app.put("/api/dashboard/theme")
 async def set_dashboard_theme(body: ThemeSetBody):
     """Set the active dashboard theme (persists to config.yaml)."""
+    builtin_names = {t["name"] for t in _BUILTIN_DASHBOARD_THEMES}
+    theme_name = body.name if body.name in builtin_names else "default"
     config = load_config()
     if "dashboard" not in config:
         config["dashboard"] = {}
-    config["dashboard"]["theme"] = body.name
+    config["dashboard"]["theme"] = theme_name
     save_config(config)
-    return {"ok": True, "theme": body.name}
+    return {"ok": True, "theme": theme_name}
 
 
 # ---------------------------------------------------------------------------

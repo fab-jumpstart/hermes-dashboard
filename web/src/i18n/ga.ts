@@ -71,6 +71,7 @@ export const ga: Translations = {
       chat: "Comhrá",
       config: "Cumraíocht",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Doiciméadú",
       keys: "Eochracha",
       logs: "Logaí",

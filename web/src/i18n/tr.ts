@@ -71,6 +71,7 @@ export const tr: Translations = {
       chat: "Sohbet",
       config: "Yapılandırma",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Dokümantasyon",
       keys: "Anahtarlar",
       logs: "Günlükler",

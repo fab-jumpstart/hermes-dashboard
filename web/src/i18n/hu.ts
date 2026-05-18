@@ -71,6 +71,7 @@ export const hu: Translations = {
       chat: "Csevegés",
       config: "Beállítások",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Dokumentáció",
       keys: "Kulcsok",
       logs: "Naplók",

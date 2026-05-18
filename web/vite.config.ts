@@ -92,6 +92,44 @@ export default defineConfig({
   build: {
     outDir: "../hermes_cli/web_dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return undefined;
+          const [, pkgPath] = id.split("node_modules/");
+          const [scopeOrName, scopedName] = pkgPath.split("/");
+          const pkg = scopeOrName.startsWith("@")
+            ? `${scopeOrName}/${scopedName}`
+            : scopeOrName;
+          if (
+            pkg === "react" ||
+            pkg === "react-dom" ||
+            pkg === "react-router" ||
+            pkg === "react-router-dom" ||
+            pkg === "scheduler"
+          ) {
+            return "vendor-react";
+          }
+          if (pkg === "lucide-react" || pkg === "lucide") {
+            return "vendor-icons";
+          }
+          if (pkg === "@nous-research/ui") return "vendor-nous-ui";
+          if (pkg.startsWith("@xterm/")) return "vendor-terminal";
+          if (
+            pkg === "three" ||
+            pkg === "@react-three/fiber" ||
+            pkg === "leva" ||
+            pkg === "gsap"
+          ) {
+            return "vendor-visual";
+          }
+          if (pkg.startsWith("@observablehq/") || pkg.startsWith("d3-")) {
+            return "vendor-charts";
+          }
+          return "vendor";
+        },
+      },
+    },
   },
   server: {
     proxy: {

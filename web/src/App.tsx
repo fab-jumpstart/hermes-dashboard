@@ -1,9 +1,12 @@
 import {
   useCallback,
   useEffect,
+  lazy,
   useMemo,
   useState,
+  Suspense,
   type ComponentType,
+  type LazyExoticComponent,
   type ReactNode,
 } from "react";
 import {
@@ -55,18 +58,6 @@ import { SidebarStatusStrip } from "@/components/SidebarStatusStrip";
 import { PageHeaderProvider } from "@/contexts/PageHeaderProvider";
 import { useSystemActions } from "@/contexts/useSystemActions";
 import type { SystemAction } from "@/contexts/system-actions-context";
-import ConfigPage from "@/pages/ConfigPage";
-import DocsPage from "@/pages/DocsPage";
-import EnvPage from "@/pages/EnvPage";
-import SessionsPage from "@/pages/SessionsPage";
-import LogsPage from "@/pages/LogsPage";
-import AnalyticsPage from "@/pages/AnalyticsPage";
-import ModelsPage from "@/pages/ModelsPage";
-import CronPage from "@/pages/CronPage";
-import ProfilesPage from "@/pages/ProfilesPage";
-import SkillsPage from "@/pages/SkillsPage";
-import PluginsPage from "@/pages/PluginsPage";
-import ChatPage from "@/pages/ChatPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useI18n } from "@/i18n";
@@ -76,6 +67,24 @@ import type { PluginManifest } from "@/plugins";
 import { useTheme } from "@/themes";
 import { isDashboardEmbeddedChatEnabled } from "@/lib/dashboard-flags";
 import { api } from "@/lib/api";
+
+const ConfigPage = lazy(() => import("@/pages/ConfigPage"));
+const DocsPage = lazy(() => import("@/pages/DocsPage"));
+const EnvPage = lazy(() => import("@/pages/EnvPage"));
+const SessionsPage = lazy(() => import("@/pages/SessionsPage"));
+const LogsPage = lazy(() => import("@/pages/LogsPage"));
+const AnalyticsPage = lazy(() => import("@/pages/AnalyticsPage"));
+const ModelsPage = lazy(() => import("@/pages/ModelsPage"));
+const CronPage = lazy(() => import("@/pages/CronPage"));
+const CodesPage = lazy(() => import("@/pages/CodesPage"));
+const ProfilesPage = lazy(() => import("@/pages/ProfilesPage"));
+const SkillsPage = lazy(() => import("@/pages/SkillsPage"));
+const PluginsPage = lazy(() => import("@/pages/PluginsPage"));
+const ChatPage = lazy(() => import("@/pages/ChatPage"));
+
+type RouteComponent =
+  | ComponentType<Record<string, never>>
+  | LazyExoticComponent<ComponentType<Record<string, never>>>;
 
 function RootRedirect() {
   return <Navigate to="/sessions" replace />;
@@ -87,6 +96,17 @@ function UnknownRouteFallback({ pluginsLoading }: { pluginsLoading: boolean }) {
     return null;
   }
   return <Navigate to="/sessions" replace />;
+}
+
+function RouteLoading() {
+  return (
+    <div className="flex min-h-[12rem] min-w-0 flex-1 items-center justify-center">
+      <div className="flex items-center gap-2 text-sm text-muted-foreground">
+        <Spinner />
+        <span>Loading…</span>
+      </div>
+    </div>
+  );
 }
 
 const CHAT_NAV_ITEM: NavItem = {
@@ -105,13 +125,14 @@ const CHAT_NAV_ITEM: NavItem = {
  * Routing still owns the URL so /chat deep-links, browser back/forward,
  * and nav highlight keep working.
  */
-const BUILTIN_ROUTES_CORE: Record<string, ComponentType> = {
+const BUILTIN_ROUTES_CORE: Record<string, RouteComponent> = {
   "/": RootRedirect,
   "/sessions": SessionsPage,
   "/analytics": AnalyticsPage,
   "/models": ModelsPage,
   "/logs": LogsPage,
   "/cron": CronPage,
+  "/codes": CodesPage,
   "/skills": SkillsPage,
   "/plugins": PluginsPage,
   "/profiles": ProfilesPage,
@@ -149,6 +170,7 @@ const BUILTIN_NAV_REST: NavItem[] = [
   },
   { path: "/logs", labelKey: "logs", label: "Logs", icon: FileText },
   { path: "/cron", labelKey: "cron", label: "Cron", icon: Clock },
+  { path: "/codes", labelKey: "codes", label: "Codes", icon: Code },
   { path: "/skills", labelKey: "skills", label: "Skills", icon: Package },
   { path: "/plugins", labelKey: "plugins", label: "Plugins", icon: Puzzle },
   { path: "/profiles", labelKey: "profiles", label: "Profiles", icon: Users },
@@ -243,7 +265,7 @@ function partitionSidebarNav(
 }
 
 function buildRoutes(
-  builtinRoutes: Record<string, ComponentType>,
+  builtinRoutes: Record<string, RouteComponent>,
   manifests: PluginManifest[],
 ): Array<{
   key: string;
@@ -416,7 +438,7 @@ export default function App() {
   return (
     <div
       data-layout-variant={layoutVariant}
-      className="font-mondwest flex h-dvh max-h-dvh min-h-0 flex-col overflow-hidden bg-black uppercase text-midground antialiased"
+      className="hermes-dashboard-shell font-sans flex h-dvh max-h-dvh min-h-0 flex-col overflow-hidden bg-background-base normal-case text-foreground antialiased"
     >
       <SelectionSwitcher />
       <Backdrop />
@@ -426,11 +448,11 @@ export default function App() {
         className={cn(
           "lg:hidden fixed top-0 left-0 right-0 z-40 h-12",
           "flex items-center gap-2 px-3",
-          "border-b border-current/20",
-          "bg-background-base/90 backdrop-blur-sm",
+          "border-b border-border",
+          "hermes-js-mobile-header bg-card/95 backdrop-blur-sm",
         )}
         style={{
-          background: "var(--component-header-background)",
+          background: "var(--component-header-background, var(--color-card))",
           borderImage: "var(--component-header-border-image)",
           clipPath: "var(--component-header-clip-path)",
         }}
@@ -442,14 +464,13 @@ export default function App() {
           aria-label={t.app.openNavigation}
           aria-expanded={mobileOpen}
           aria-controls="app-sidebar"
-          className="text-midground/70 hover:text-midground"
+          className="text-muted-foreground hover:text-foreground"
         >
           <Menu />
         </Button>
 
         <Typography
-          className="font-bold text-[0.95rem] leading-[0.95] tracking-[0.05em] text-midground"
-          style={{ mixBlendMode: "plus-lighter" }}
+          className="font-bold text-[0.95rem] leading-none text-foreground"
         >
           {t.app.brand}
         </Typography>
@@ -462,7 +483,7 @@ export default function App() {
           onClick={closeMobile}
           className={cn(
             "lg:hidden fixed inset-0 z-40 p-0 block",
-            "bg-black/60 backdrop-blur-sm",
+            "bg-black/35 backdrop-blur-sm",
           )}
         />
       )}
@@ -476,34 +497,32 @@ export default function App() {
             aria-label={t.app.navigation}
             className={cn(
               "fixed top-0 left-0 z-50 flex h-dvh max-h-dvh w-64 min-h-0 flex-col",
-              "border-r border-current/20",
-              "bg-background-base/95 backdrop-blur-sm",
+              "border-r border-border",
               "transition-transform duration-200 ease-out",
               mobileOpen ? "translate-x-0" : "-translate-x-full",
               "lg:sticky lg:top-0 lg:translate-x-0 lg:shrink-0",
+              "ds-navbar hermes-js-sidebar",
             )}
             style={{
-              background: "var(--component-sidebar-background)",
+              background: "var(--component-sidebar-background, var(--color-card))",
               clipPath: "var(--component-sidebar-clip-path)",
               borderImage: "var(--component-sidebar-border-image)",
             }}
           >
             <div
               className={cn(
+                "ds-navbar-brand hermes-js-sidebar__brandbar",
                 "flex h-14 shrink-0 items-center justify-between gap-2 px-4",
-                "border-b border-current/20",
+                "border-b border-border",
               )}
             >
               <div className="flex items-center gap-2">
                 <PluginSlot name="header-left" />
 
                 <Typography
-                  className="font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground"
-                  style={{ mixBlendMode: "plus-lighter" }}
+                  className="ds-navbar-brand-logo hermes-js-sidebar__brand font-bold text-[1.1rem] leading-tight text-foreground"
                 >
                   Hermes
-                  <br />
-                  Agent
                 </Typography>
               </div>
 
@@ -512,17 +531,17 @@ export default function App() {
                 size="icon"
                 onClick={closeMobile}
                 aria-label={t.app.closeNavigation}
-                className="lg:hidden text-midground/70 hover:text-midground"
+                className="lg:hidden text-muted-foreground hover:text-foreground"
               >
                 <X />
               </Button>
             </div>
 
             <nav
-              className="min-h-0 w-full flex-1 overflow-y-auto overflow-x-hidden border-t border-current/10 py-2"
+              className="hermes-js-sidebar__nav min-h-0 w-full flex-1 overflow-hidden border-t border-border"
               aria-label={t.app.navigation}
             >
-              <ul className="flex flex-col">
+              <ul className="ds-navbar-nav hermes-js-sidebar__nav-list flex flex-col">
                 {sidebarNav.coreItems.map((item) => (
                   <SidebarNavLink
                     closeMobile={closeMobile}
@@ -536,20 +555,22 @@ export default function App() {
               {sidebarNav.pluginItems.length > 0 && (
                 <div
                   aria-labelledby="hermes-sidebar-plugin-nav-heading"
-                  className="flex flex-col border-t border-current/10 pb-2"
+                  className="hermes-js-sidebar__section flex flex-col border-t border-border pb-2"
                   role="group"
                 >
                   <span
                     className={cn(
+                      "hermes-js-sidebar__label",
+                      "ds-label",
                       "px-5 pt-2.5 pb-1",
-                      "font-mondwest text-[0.6rem] tracking-[0.15em] uppercase opacity-30",
+                      "text-[0.72rem] font-bold text-muted-foreground",
                     )}
                     id="hermes-sidebar-plugin-nav-heading"
                   >
                     {t.app.pluginNavSection}
                   </span>
 
-                  <ul className="flex flex-col">
+                  <ul className="ds-navbar-nav hermes-js-sidebar__nav-list flex flex-col">
                     {sidebarNav.pluginItems.map((item) => (
                       <SidebarNavLink
                         closeMobile={closeMobile}
@@ -567,9 +588,10 @@ export default function App() {
 
             <div
               className={cn(
+                "hermes-js-sidebar__controls",
                 "flex shrink-0 items-center justify-between gap-2",
                 "px-3 py-2",
-                "border-t border-current/20",
+                "border-t border-border",
               )}
             >
               <div className="flex min-w-0 items-center gap-2">
@@ -601,45 +623,47 @@ export default function App() {
                     "min-h-0 flex flex-1 flex-col",
                 )}
               >
-                <Routes>
-                  {routes.map(({ key, path, element }) => (
-                    <Route key={key} path={path} element={element} />
-                  ))}
-                  <Route
-                    path="*"
-                    element={
-                      <UnknownRouteFallback pluginsLoading={pluginsLoading} />
-                    }
-                  />
-                </Routes>
+                <Suspense fallback={<RouteLoading />}>
+                  <Routes>
+                    {routes.map(({ key, path, element }) => (
+                      <Route key={key} path={path} element={element} />
+                    ))}
+                    <Route
+                      path="*"
+                      element={
+                        <UnknownRouteFallback pluginsLoading={pluginsLoading} />
+                      }
+                    />
+                  </Routes>
 
-                {embeddedChat &&
-                  !chatOverriddenByPlugin &&
-                  (pluginsLoading ? (
-                    isChatRoute ? (
-                      <div
-                        className="flex min-h-0 min-w-0 flex-1 items-center justify-center"
-                        aria-busy="true"
-                        aria-live="polite"
-                      >
-                        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                          <Spinner />
-                          <span>Loading chat…</span>
+                  {embeddedChat &&
+                    !chatOverriddenByPlugin &&
+                    (pluginsLoading ? (
+                      isChatRoute ? (
+                        <div
+                          className="flex min-h-0 min-w-0 flex-1 items-center justify-center"
+                          aria-busy="true"
+                          aria-live="polite"
+                        >
+                          <div className="flex items-center gap-2 text-sm text-muted-foreground">
+                            <Spinner />
+                            <span>Loading chat…</span>
+                          </div>
                         </div>
+                      ) : null
+                    ) : (
+                      <div
+                        data-chat-active={isChatRoute ? "true" : "false"}
+                        className={cn(
+                          "min-h-0 min-w-0",
+                          isChatRoute ? "flex flex-1 flex-col" : "hidden",
+                        )}
+                        aria-hidden={!isChatRoute}
+                      >
+                        <ChatPage isActive={isChatRoute} />
                       </div>
-                    ) : null
-                  ) : (
-                    <div
-                      data-chat-active={isChatRoute ? "true" : "false"}
-                      className={cn(
-                        "min-h-0 min-w-0",
-                        isChatRoute ? "flex flex-1 flex-col" : "hidden",
-                      )}
-                      aria-hidden={!isChatRoute}
-                    >
-                      <ChatPage isActive={isChatRoute} />
-                    </div>
-                  ))}
+                    ))}
+                </Suspense>
               </div>
               <PluginSlot name="post-main" />
             </div>
@@ -667,35 +691,24 @@ function SidebarNavLink({ closeMobile, item, t }: SidebarNavLinkProps) {
         onClick={closeMobile}
         className={({ isActive }) =>
           cn(
+            "hermes-js-sidebar-link",
+            "ds-navbar-item",
             "group relative flex items-center gap-3",
-            "px-5 py-2.5",
-            "font-mondwest text-[0.8rem] tracking-[0.12em]",
             "whitespace-nowrap transition-colors cursor-pointer",
-            "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-midground",
-            isActive ? "text-midground" : "opacity-60 hover:opacity-100",
+            "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
+            isActive
+              ? "text-foreground"
+              : "text-muted-foreground hover:text-foreground",
           )
         }
         style={{
           clipPath: "var(--component-tab-clip-path)",
         }}
       >
-        {({ isActive }) => (
+        {() => (
           <>
-            <Icon className="h-3.5 w-3.5 shrink-0" />
+            <Icon className="ds-navbar-item-icon h-4 w-4 shrink-0" />
             <span className="truncate">{navLabel}</span>
-
-            <span
-              aria-hidden
-              className="absolute inset-y-0.5 left-1.5 right-1.5 bg-midground opacity-0 pointer-events-none transition-opacity duration-200 group-hover:opacity-5"
-            />
-
-            {isActive && (
-              <span
-                aria-hidden
-                className="absolute left-0 top-0 bottom-0 w-px bg-midground"
-                style={{ mixBlendMode: "plus-lighter" }}
-              />
-            )}
           </>
         )}
       </NavLink>
@@ -736,15 +749,18 @@ function SidebarSystemActions({ onNavigate }: { onNavigate: () => void }) {
   return (
     <div
       className={cn(
+        "hermes-js-sidebar__section",
         "shrink-0 flex flex-col",
-        "border-t border-current/10",
+        "border-t border-border",
         "py-1",
       )}
     >
       <span
         className={cn(
+          "hermes-js-sidebar__label",
+          "ds-label",
           "px-5 pt-0.5 pb-0.5",
-          "font-mondwest text-[0.6rem] tracking-[0.15em] uppercase opacity-30",
+          "text-[0.72rem] font-bold text-muted-foreground",
         )}
       >
         {t.app.system}
@@ -769,11 +785,12 @@ function SidebarSystemActions({ onNavigate }: { onNavigate: () => void }) {
                 aria-busy={busy}
                 active={busy}
                 className={cn(
+                  "hermes-js-sidebar-action",
+                  "ds-navbar-item",
                   "gap-3 px-5 py-1.5 whitespace-nowrap",
-                  "font-mondwest text-[0.75rem] tracking-[0.1em]",
                   "transition-opacity",
                   busy
-                    ? "text-midground opacity-100"
+                    ? "text-foreground opacity-100"
                     : "opacity-60 hover:opacity-100",
                   "disabled:opacity-30",
                 )}
@@ -792,19 +809,6 @@ function SidebarSystemActions({ onNavigate }: { onNavigate: () => void }) {
                 )}
 
                 <span className="truncate">{displayLabel}</span>
-
-                <span
-                  aria-hidden
-                  className="absolute inset-y-0.5 left-1.5 right-1.5 bg-midground opacity-0 pointer-events-none transition-opacity duration-200 group-hover:opacity-5"
-                />
-
-                {busy && (
-                  <span
-                    aria-hidden
-                    className="absolute left-0 top-0 bottom-0 w-px bg-midground"
-                    style={{ mixBlendMode: "plus-lighter" }}
-                  />
-                )}
               </ListItem>
             </li>
           );

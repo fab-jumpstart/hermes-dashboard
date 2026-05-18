@@ -22,6 +22,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   sections
 }: StreamingAssistantProps) {
   const ui = useStore($uiState)
+  const sidebar = ui.sidebarMode
   const streamSegments = useTurnSelector(state => state.streamSegments)
   const streamPendingTools = useTurnSelector(state => state.streamPendingTools)
   const streaming = useTurnSelector(state => state.streaming)

@@ -179,7 +179,7 @@ export function SessionPicker({ gw, onCancel, onSelect, t }: SessionPickerProps)
         const pendingDelete = confirmDelete === i
 
         return (
-          <Box key={s.id}>
+          <Box key={s.id} onClick={() => onSelect(items[i]!.id)} onMouseEnter={() => setSel(i)}>
             <Text bold={selected} color={selected ? t.color.accent : t.color.muted} inverse={selected}>
               {selected ? '▸ ' : '  '}
             </Text>
@@ -213,7 +213,7 @@ export function SessionPicker({ gw, onCancel, onSelect, t }: SessionPickerProps)
       {deleting ? (
         <OverlayHint t={t}>deleting…</OverlayHint>
       ) : (
-        <OverlayHint t={t}>↑/↓ select · Enter resume · 1-9 quick · d delete · Esc/q cancel</OverlayHint>
+        <OverlayHint t={t}>↑/↓ select · Enter/click resume · 1-9 quick · d delete · Esc/q cancel</OverlayHint>
       )}
     </Box>
   )

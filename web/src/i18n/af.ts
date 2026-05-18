@@ -71,6 +71,7 @@ export const af: Translations = {
       chat: "Klets",
       config: "Konfigurasie",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Dokumentasie",
       keys: "Sleutels",
       logs: "Logs",

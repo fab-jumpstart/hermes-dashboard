@@ -1,5 +1,8 @@
+@import url('https://fonts.googleapis.com/css2?family=Raleway:wght@400;500;600;700;800&display=swap');
 @import 'tailwindcss';
 @import '@nous-research/ui/styles/globals.css';
+@import './public/jumpstart-ds/tokens.css';
+@import './public/jumpstart-ds/components.css';
 
 /* Scan the published design-system bundle so its utility classes survive
    Tailwind's JIT purge. */
@@ -36,46 +39,93 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Hermes Agent — Nous DS with the LENS_0 (Hermes teal) lens applied   */
-/* statically. Mirrors nousnet-web/(hermes-agent)/layout.tsx so the    */
-/* canonical Hermes palette is the default — teal canvas + cream      */
-/* accent — without relying on leva/gsap at runtime.                  */
+/* Hermes Agent - Jumpstart-inspired dashboard defaults.               */
 /* ------------------------------------------------------------------ */
 
 :root {
-  /* LENS_0 — from design-language/src/ui/components/overlays/index.tsx.
-     These are the defaults for the `default` (Hermes Teal) dashboard theme;
-     ThemeProvider rewrites them as inline styles when a user switches themes. */
+  --ds-color-navy: #0a122a;
+  --ds-color-navy-light: #c9d2e1;
+  --ds-color-green: #21cc36;
+  --ds-color-green-light: #ccf1d2;
+  --ds-color-yellow: #f0c808;
+  --ds-color-platinum: #f3f4f6;
+  --ds-color-platinum-light: #e6e5e3;
+  --ds-color-pink: #e81167;
+  --ds-color-teal: #09b180;
+  --ds-color-white: #ffffff;
+  --ds-color-soft: #f7f7f7;
+  --ds-color-chip: #f0f0f0;
+  --ds-color-body: #636466;
+  --ds-color-text: #141b2d;
+  --ds-color-subtle: #8f939c;
+  --ds-bg-app: var(--ds-color-soft);
+  --ds-bg-surface: var(--ds-color-white);
+  --ds-bg-alt: var(--ds-color-chip);
+  --ds-border-default: #e5e7eb;
+  --ds-border-strong: #d1d5db;
+  --ds-text-title: var(--ds-color-navy);
+  --ds-text-body: var(--ds-color-body);
+  --ds-text-muted: #8b909a;
+  --ds-color-action: var(--ds-color-green);
+  --ds-radius-sm: 8px;
+  --ds-radius-md: 12px;
+  --ds-radius-lg: 16px;
+  --ds-radius-pill: 999px;
+  --ds-shadow-sm: 0 4px 14px rgba(10, 18, 42, 0.06);
+  --ds-shadow-md: 0 12px 28px rgba(10, 18, 42, 0.12);
+  --ds-font-size-body: 20px;
+  --ds-font-size-label: 0.775rem;
+  --ds-font-size-subtitle: 1.25rem;
+  --ds-font-size-card-title: 2rem;
+  --ds-font-size-input: 1.25rem;
+  --ds-font-size-btn: 1.094rem;
+  --ds-typography-scale-11: 13.75px;
+  --ds-typography-scale-12: 15px;
+  --ds-typography-scale-13: 16.25px;
+  --ds-typography-scale-14: 17.5px;
+  --ds-typography-scale-16: 20px;
+  --ds-typography-scale-18: 22.5px;
+  --ds-typography-scale-20: 25px;
+  --ds-typography-scale-24: 30px;
+  --ds-typography-scale-36: 45px;
+  --ds-typography-scale-48: 60px;
+
+  /* ThemeProvider rewrites these inline when a user switches themes. */
   --foreground: color-mix(in srgb, #ffffff 0%, transparent);
   --foreground-base: #ffffff;
   --foreground-alpha: 0;
-  --midground: color-mix(in srgb, #ffe6cb 100%, transparent);
-  --midground-base: #ffe6cb;
+  --midground: color-mix(in srgb, #0a122a 100%, transparent);
+  --midground-base: #0a122a;
   --midground-alpha: 1;
-  --background: color-mix(in srgb, #041c1c 100%, transparent);
-  --background-base: #041c1c;
+  --background: color-mix(in srgb, #f7f7f7 100%, transparent);
+  --background-base: #f7f7f7;
   --background-alpha: 1;
 
   /* Consumed by <Backdrop />; also theme-switchable. */
-  --warm-glow: rgba(255, 189, 56, 0.35);
-  --noise-opacity-mul: 1;
+  --warm-glow: rgba(33, 204, 54, 0.12);
+  --noise-opacity-mul: 0;
 
   /* Typography tokens — rewritten by ThemeProvider. Defaults match the
      system stack so themes that don't override look native. */
-  --theme-font-sans: system-ui, -apple-system, "Segoe UI", Roboto,
+  --theme-font-sans: "Raleway", system-ui, -apple-system, "Segoe UI", Roboto,
     "Helvetica Neue", Arial, sans-serif;
   --theme-font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo,
     Consolas, monospace;
   --theme-font-display: var(--theme-font-sans);
-  --theme-base-size: 15px;
-  --theme-line-height: 1.55;
+  --font-sans: var(--theme-font-sans);
+  --font-mondwest: var(--theme-font-sans);
+  --font-rules-compressed: var(--theme-font-sans);
+  --font-rules-expanded: var(--theme-font-sans);
+  --font-mono: var(--theme-font-mono);
+  --theme-base-size: 17.2px;
+  --theme-line-height: 1.5;
   --theme-letter-spacing: 0;
 
   /* Layout tokens. */
   --radius: 0.5rem;
   --theme-radius: 0.5rem;
-  --theme-spacing-mul: 1;
-  --theme-density: comfortable;
+  --theme-spacing-mul: 1.25;
+  --theme-density: spacious;
 }
 
 /* Theme tokens cascade into the document root so every descendant inherits
@@ -92,10 +142,29 @@ html {
 
 body {
   font-family: var(--theme-font-sans);
+  color: var(--color-foreground);
+  background: var(--background-base);
   min-height: 0;
   height: 100%;
   margin: 0;
   overflow: hidden;
+  text-transform: none;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+}
+
+.font-mondwest,
+.font-expanded,
+.font-compressed,
+.font-courier {
+  font-family: var(--theme-font-sans) !important;
+  letter-spacing: 0 !important;
+  text-transform: none !important;
 }
 
 code, kbd, pre, samp, .font-mono, .font-mono-ui {
@@ -117,10 +186,247 @@ code, kbd, pre, samp, .font-mono, .font-mono-ui {
   overflow: hidden;
 }
 
+/* ------------------------------------------------------------------ */
+/* Jumpstart dashboard shell.                                          */
+/* ------------------------------------------------------------------ */
+
+.hermes-dashboard-shell {
+  background:
+    linear-gradient(
+      180deg,
+      color-mix(in srgb, var(--ds-color-platinum) 42%, transparent),
+      transparent 28%
+    ),
+    var(--background-base);
+}
+
+.hermes-js-mobile-header {
+  background: var(--component-header-background, var(--color-card));
+  border-color: var(--ds-border-default);
+  box-shadow: var(--ds-shadow-sm);
+}
+
+.hermes-js-sidebar {
+  --ds-navbar-width: 252px;
+  --ds-navbar-bg: var(--component-sidebar-background, var(--ds-color-navy));
+  --ds-navbar-radius-bottom: 0;
+  --ds-navbar-brand-padding-y: 0;
+  --ds-navbar-brand-padding-x: 14px;
+  --ds-navbar-brand-gap: 8px;
+  --ds-navbar-logo-height: 32px;
+  --ds-navbar-nav-padding-y: 0;
+  --ds-navbar-nav-padding-x: 0;
+  --ds-navbar-nav-gap: 2px;
+  --ds-navbar-item-padding-y: 6px;
+  --ds-navbar-item-padding-x: 12px;
+  --ds-navbar-item-gap: 10px;
+  --ds-navbar-item-font-size: 13px;
+  --ds-navbar-item-font-weight: var(--ds-font-weight-semibold);
+  --ds-navbar-item-radius: 8px;
+  --ds-navbar-item-color: var(--hermes-sidebar-muted);
+  --ds-navbar-item-selected-bg: var(--ds-color-action);
+  --ds-navbar-item-selected-color: var(--ds-color-white);
+  --hermes-sidebar-edge-x: 8px;
+  --hermes-sidebar-block-gap: 14px;
+  --hermes-sidebar-footer-gap: 10px;
+
+  --hermes-sidebar-bg: var(--component-sidebar-background, var(--ds-color-navy));
+  --hermes-sidebar-fg: var(
+    --component-sidebar-foreground,
+    var(--ds-text-on-dark)
+  );
+  --hermes-sidebar-muted: color-mix(
+    in srgb,
+    var(--hermes-sidebar-fg) 68%,
+    transparent
+  );
+  --hermes-sidebar-border: color-mix(
+    in srgb,
+    var(--hermes-sidebar-fg) 14%,
+    transparent
+  );
+
+  --color-foreground: var(--hermes-sidebar-fg);
+  --color-card-foreground: var(--hermes-sidebar-fg);
+  --color-muted-foreground: var(--hermes-sidebar-muted);
+  --color-secondary: color-mix(
+    in srgb,
+    var(--hermes-sidebar-fg) 7%,
+    transparent
+  );
+  --color-secondary-foreground: var(--hermes-sidebar-fg);
+  --color-border: var(--hermes-sidebar-border);
+  --color-primary: var(--ds-color-action);
+  --color-primary-foreground: var(--ds-color-white);
+  --color-accent: var(--ds-color-action);
+  --color-accent-foreground: var(--ds-color-white);
+  --color-ring: var(--ds-color-action);
+
+  background: var(--hermes-sidebar-bg);
+  color: var(--hermes-sidebar-fg);
+  border: 0 !important;
+  box-shadow: 10px 0 28px rgba(10, 18, 42, 0.12);
+  width: var(--ds-navbar-width) !important;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+}
+
+.hermes-js-sidebar__brandbar,
+.hermes-js-sidebar__section,
+.hermes-js-sidebar__controls,
+.hermes-js-sidebar__footer {
+  border-color: transparent !important;
+  border-width: 0 !important;
+}
+
+.hermes-js-sidebar__brandbar {
+  height: 48px !important;
+  min-height: 48px;
+  padding: 0 var(--ds-navbar-brand-padding-x) !important;
+  margin-bottom: 8px;
+}
+
+.hermes-js-sidebar__brand {
+  color: var(--hermes-sidebar-fg);
+  font-size: 16px !important;
+  letter-spacing: 0;
+  line-height: 1;
+}
+
+.hermes-js-sidebar__brand::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: var(--ds-radius-pill);
+  background: var(--ds-color-action);
+  box-shadow: var(--ds-shadow-green);
+  vertical-align: 0.04em;
+}
+
+.hermes-js-sidebar__nav {
+  border-width: 0 !important;
+  flex: 0 1 auto !important;
+  padding: 0 var(--hermes-sidebar-edge-x) !important;
+  overflow-y: hidden !important;
+}
+
+.hermes-js-sidebar__nav-list {
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.hermes-js-sidebar__nav > .hermes-js-sidebar__section {
+  margin-top: var(--hermes-sidebar-block-gap);
+}
+
+.hermes-js-sidebar__label {
+  color: var(--hermes-sidebar-muted);
+  margin: 0;
+  padding: 8px 12px 6px !important;
+  font-size: 10px !important;
+  font-weight: var(--ds-font-weight-bold);
+  letter-spacing: 0.07em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.hermes-js-sidebar-link,
+.hermes-js-sidebar-action {
+  min-height: 31px;
+  gap: var(--ds-navbar-item-gap);
+  border-radius: var(--ds-navbar-item-radius);
+  color: var(--hermes-sidebar-muted);
+  font-size: var(--ds-navbar-item-font-size);
+  font-weight: var(--ds-font-weight-semibold);
+  line-height: 1.2;
+}
+
+.hermes-js-sidebar-link {
+  margin-inline: 0;
+  padding: var(--ds-navbar-item-padding-y) var(--ds-navbar-item-padding-x) !important;
+}
+
+.hermes-js-sidebar-link:hover,
+.hermes-js-sidebar-action:hover {
+  background: var(--color-secondary);
+  color: var(--hermes-sidebar-fg);
+}
+
+.hermes-js-sidebar-link[aria-current="page"] {
+  background: var(--color-accent);
+  color: var(--color-accent-foreground);
+}
+
+.hermes-js-sidebar-link svg,
+.hermes-js-sidebar-action svg {
+  color: currentColor;
+  width: 15px;
+  height: 15px;
+  stroke-width: 2;
+}
+
+.hermes-js-sidebar__status {
+  color: var(--hermes-sidebar-muted);
+  padding: 4px 12px 7px !important;
+}
+
+.hermes-js-sidebar__status div {
+  gap: 3px;
+  font-size: 10.5px !important;
+  line-height: 1.25;
+}
+
+.hermes-js-sidebar-action {
+  min-height: 30px;
+  padding: 5px 12px !important;
+}
+
+.hermes-js-sidebar__section {
+  padding-bottom: 0 !important;
+}
+
+.hermes-js-sidebar > .hermes-js-sidebar__section {
+  margin: var(--hermes-sidebar-block-gap) var(--hermes-sidebar-edge-x) 0;
+}
+
+.hermes-js-sidebar__controls {
+  min-height: 38px;
+  margin: auto 10px 0;
+  padding: var(--hermes-sidebar-footer-gap) 0 4px !important;
+}
+
+.hermes-js-sidebar__controls .ds-btn,
+.hermes-js-sidebar__controls button {
+  min-height: 28px;
+  height: 28px;
+  padding: 0 8px !important;
+  font-size: 11.5px !important;
+}
+
+.hermes-js-sidebar__footer {
+  min-height: 34px;
+  padding: 6px 14px 10px !important;
+}
+
+.hermes-js-sidebar__footer a,
+.hermes-js-sidebar__footer span {
+  font-size: 11px !important;
+  color: var(--hermes-sidebar-muted);
+}
+
+.hermes-js-sidebar__footer a:hover {
+  color: var(--hermes-sidebar-fg);
+}
+
 /* Nousnet's hermes-agent layout bumps `small` and `code` to readable
    dashboard sizes. Keep in sync. */
-small { font-size: 1.0625rem; }
-code { font-size: 0.875rem; }
+small { font-size: 0.85rem; }
+code { font-size: 0.85rem; }
 
 /* Shadcn-compat tokens.
    The dashboard's page code predates the Nous DS and uses shadcn-style
@@ -128,28 +434,26 @@ code { font-size: 0.875rem; }
    extensively. Rather than rewrite every call site, we expose those
    tokens on top of the Nous palette so classes continue to resolve. */
 @theme inline {
-  /* Remap foreground to midground so `text-foreground` / `bg-foreground`
-     stay visible — in LENS_0, `--foreground` itself has alpha 0. */
   --color-foreground: var(--midground);
 
-  --color-card: color-mix(in srgb, var(--midground-base) 4%, var(--background-base));
+  --color-card: var(--ds-bg-surface);
   --color-card-foreground: var(--midground);
-  --color-primary: var(--midground);
-  --color-primary-foreground: var(--background-base);
-  --color-secondary: color-mix(in srgb, var(--midground-base) 6%, var(--background-base));
+  --color-primary: var(--ds-color-action);
+  --color-primary-foreground: var(--ds-color-white);
+  --color-secondary: var(--ds-color-platinum);
   --color-secondary-foreground: var(--midground);
-  --color-muted: color-mix(in srgb, var(--midground-base) 8%, var(--background-base));
-  --color-muted-foreground: color-mix(in srgb, var(--midground-base) 55%, transparent);
-  --color-accent: color-mix(in srgb, var(--midground-base) 10%, var(--background-base));
+  --color-muted: var(--ds-color-chip);
+  --color-muted-foreground: var(--ds-color-body);
+  --color-accent: var(--ds-color-green-light);
   --color-accent-foreground: var(--midground);
-  --color-destructive: #fb2c36;
+  --color-destructive: var(--ds-color-pink);
   --color-destructive-foreground: #ffffff;
-  --color-success: #4ade80;
-  --color-warning: #ffbd38;
-  --color-border: color-mix(in srgb, var(--midground-base) 15%, transparent);
-  --color-input: color-mix(in srgb, var(--midground-base) 15%, transparent);
-  --color-ring: var(--midground);
-  --color-popover: color-mix(in srgb, var(--midground-base) 4%, var(--background-base));
+  --color-success: var(--ds-color-green);
+  --color-warning: var(--ds-color-yellow);
+  --color-border: var(--ds-border-default);
+  --color-input: var(--ds-border-strong);
+  --color-ring: var(--ds-color-action);
+  --color-popover: var(--color-card);
   --color-popover-foreground: var(--midground);
 
   --radius-sm: calc(var(--theme-radius) - 4px);
@@ -226,4 +530,3 @@ code { font-size: 0.875rem; }
 :root[style*="--theme-asset-bg:"] .theme-default-filler {
   display: none;
 }
-

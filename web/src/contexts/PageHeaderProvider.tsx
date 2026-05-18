@@ -20,13 +20,11 @@ export function PageHeaderProvider({
 
   // Clear any per-page title / toolbar slots when the path changes. Child routes
   // re-fill these on mount via usePageHeader.
-  /* eslint-disable react-hooks/set-state-in-effect */
   useLayoutEffect(() => {
     setTitleOverride(null);
     setAfterTitle(null);
     setEnd(null);
   }, [pathname]);
-  /* eslint-enable react-hooks/set-state-in-effect */
 
   const defaultTitle = useMemo(
     () => resolvePageTitle(pathname, t, pluginTabs),
@@ -52,8 +50,8 @@ export function PageHeaderProvider({
           className={cn(
             "z-1 w-full shrink-0",
             "box-border h-14 min-h-14",
-            "border-b border-current/20",
-            "bg-background-base/40 backdrop-blur-sm",
+            "border-b border-border",
+            "bg-card/85 backdrop-blur-sm",
             "overflow-hidden",
             "sm:min-h-0",
           )}
@@ -69,8 +67,7 @@ export function PageHeaderProvider({
           >
             <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
               <h1
-                className="font-expanded min-w-0 truncate text-sm font-bold tracking-[0.08em] text-midground"
-                style={{ mixBlendMode: "plus-lighter" }}
+                className="min-w-0 truncate text-sm font-bold text-foreground"
               >
                 {displayTitle}
               </h1>

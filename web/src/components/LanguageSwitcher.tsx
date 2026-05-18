@@ -52,14 +52,11 @@ export function LanguageSwitcher() {
         aria-label={t.language.switchTo}
         aria-haspopup="listbox"
         aria-expanded={open}
-        className="px-2 py-1 normal-case tracking-normal font-normal text-xs text-muted-foreground hover:text-foreground"
+        className="ds-btn ds-btn-secondary px-2 py-1 normal-case tracking-normal font-normal text-xs text-muted-foreground hover:text-foreground"
       >
         <span className="inline-flex items-center gap-1.5">
           <span className="text-base leading-none">{current.flag}</span>
-          <Typography
-            mondwest
-            className="hidden sm:inline tracking-wide uppercase text-[0.65rem]"
-          >
+          <Typography className="hidden text-[0.75rem] font-semibold sm:inline">
             {locale === "en" ? "EN" : current.name}
           </Typography>
         </span>

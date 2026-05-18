@@ -28,6 +28,7 @@ import { randomBytes } from 'crypto';
 import { execSync } from 'child_process';
 import { tmpdir } from 'os';
 import qrcode from 'qrcode-terminal';
+import QRCode from 'qrcode';
 import { matchesAllowedUser, parseAllowedUsers } from './allowlist.js';
 
 // Parse CLI args
@@ -51,6 +52,7 @@ const AUDIO_CACHE_DIR = path.join(process.env.HOME || '~', '.hermes', 'audio_cac
 const PAIR_ONLY = args.includes('--pair-only');
 const WHATSAPP_MODE = getArg('mode', process.env.WHATSAPP_MODE || 'self-chat'); // "bot" or "self-chat"
 const ALLOWED_USERS = parseAllowedUsers(process.env.WHATSAPP_ALLOWED_USERS || '');
+const QR_HTML_PATH = process.env.WHATSAPP_QR_HTML || '';
 const DEFAULT_REPLY_PREFIX = '⚕ *Hermes Agent*\n────────────\n';
 const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
   ? DEFAULT_REPLY_PREFIX
@@ -65,6 +67,34 @@ const SEND_TIMEOUT_MS = parseInt(process.env.WHATSAPP_SEND_TIMEOUT_MS || '60000'
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function writeQrHtml(body) {
+  if (!QR_HTML_PATH) return;
+  mkdirSync(path.dirname(QR_HTML_PATH), { recursive: true });
+  writeFileSync(
+    QR_HTML_PATH,
+    `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="4" />
+  <title>Hermes WhatsApp QR</title>
+  <style>
+    :root { font-family: Raleway, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #0a122a; background: #f7f7f7; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; }
+    main { width: min(720px, calc(100vw - 32px)); background: #fff; border: 1px solid #e5e7eb; border-radius: 16px; padding: 32px; box-shadow: 0 12px 28px rgba(10,18,42,.12); text-align: center; }
+    h1 { margin: 0 0 8px; font-size: 28px; line-height: 1.1; }
+    p { color: #636466; font-size: 16px; line-height: 1.5; }
+    img { width: min(440px, 88vw); height: auto; image-rendering: pixelated; margin: 20px auto; display: block; }
+    .ok { color: #21cc36; font-weight: 700; }
+    .hint { color: #8b909a; font-size: 14px; }
+  </style>
+</head>
+<body>${body}</body>
+</html>`,
+  );
 }
 
 function sendWithTimeout(chatId, payload, timeoutMs = SEND_TIMEOUT_MS) {
@@ -207,6 +237,14 @@ async function startSocket() {
       console.log('\n📱 Scan this QR code with WhatsApp on your phone:\n');
       qrcode.generate(qr, { small: true });
       console.log('\nWaiting for scan...\n');
+      QRCode.toDataURL(qr, { margin: 2, width: 480, errorCorrectionLevel: 'M' })
+        .then((dataUrl) => writeQrHtml(`<main>
+          <h1>Conectar Hermes ao WhatsApp</h1>
+          <p>Abra o WhatsApp no celular: <strong>Configurações &gt; Dispositivos conectados &gt; Conectar dispositivo</strong>.</p>
+          <img src="${dataUrl}" alt="QR code para conectar WhatsApp ao Hermes" />
+          <p class="hint">Esta página atualiza sozinha se o QR expirar.</p>
+        </main>`))
+        .catch(() => {});
     }
 
     if (connection === 'close') {
@@ -228,6 +266,7 @@ async function startSocket() {
     } else if (connection === 'open') {
       connectionState = 'connected';
       console.log('✅ WhatsApp connected!');
+      writeQrHtml(`<main><h1 class="ok">WhatsApp conectado</h1><p>O Hermes já pode usar esta sessão.</p></main>`);
       if (PAIR_ONLY) {
         console.log('✅ Pairing complete. Credentials saved.');
         // Give Baileys a moment to flush creds, then exit cleanly
@@ -280,8 +319,22 @@ async function startSocket() {
         const myNumber = (sock.user?.id || '').replace(/:.*@/, '@').replace(/@.*/, '');
         const myLid = (sock.user?.lid || '').replace(/:.*@/, '@').replace(/@.*/, '');
         const chatNumber = chatId.replace(/@.*/, '');
-        const isSelfChat = (myNumber && chatNumber === myNumber) || (myLid && chatNumber === myLid);
-        if (!isSelfChat) continue;
+        const isSelfChat =
+          (myNumber && chatNumber === myNumber) ||
+          (myLid && chatNumber === myLid) ||
+          matchesAllowedUser(chatId, ALLOWED_USERS, SESSION_DIR) ||
+          matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR);
+        if (!isSelfChat) {
+          try {
+            console.log(JSON.stringify({
+              event: 'ignored',
+              reason: 'self_chat_from_me_not_self',
+              chatId,
+              senderId,
+            }));
+          } catch {}
+          continue;
+        }
       }
 
       // Handle !fromMe messages (from other people) based on mode.
@@ -291,17 +344,24 @@ async function startSocket() {
       // to arbitrary incoming messages (#8389).
       if (!msg.key.fromMe) {
         if (WHATSAPP_MODE === 'self-chat') {
-          try {
-            console.log(JSON.stringify({
-              event: 'ignored',
-              reason: 'self_chat_mode_rejects_non_self',
-              chatId,
-              senderId,
-            }));
-          } catch {}
-          continue;
-        }
-        if (!matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)) {
+          const allowedSelfChat =
+            matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR) ||
+            matchesAllowedUser(chatId, ALLOWED_USERS, SESSION_DIR);
+          if (allowedSelfChat) {
+            // Linked-device self chats can arrive as !fromMe even when the
+            // sender is the owner number. Let the configured allowlist decide.
+          } else {
+            try {
+              console.log(JSON.stringify({
+                event: 'ignored',
+                reason: 'self_chat_mode_rejects_non_self',
+                chatId,
+                senderId,
+              }));
+            } catch {}
+            continue;
+          }
+        } else if (!matchesAllowedUser(senderId, ALLOWED_USERS, SESSION_DIR)) {
           try {
             console.log(JSON.stringify({
               event: 'ignored',
@@ -481,6 +541,130 @@ app.use((req, res, next) => {
     });
   }
   next();
+});
+
+function formatUptime(seconds) {
+  const total = Math.max(0, Math.floor(seconds));
+  const days = Math.floor(total / 86400);
+  const hours = Math.floor((total % 86400) / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  const parts = [];
+  if (days) parts.push(`${days}d`);
+  if (hours || days) parts.push(`${hours}h`);
+  parts.push(`${minutes}m`);
+  return parts.join(' ');
+}
+
+function renderStatusPage() {
+  const connected = connectionState === 'connected';
+  const badgeClass = connected ? 'ok' : 'warn';
+  const statusText = connected ? 'WhatsApp conectado' : 'WhatsApp aguardando conexao';
+
+  return `<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="refresh" content="10" />
+  <title>Hermes WhatsApp Bridge</title>
+  <style>
+    :root {
+      color: #0a122a;
+      background: #f7f7f7;
+      font-family: Raleway, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+    }
+    main {
+      width: min(760px, calc(100vw - 32px));
+      box-sizing: border-box;
+      background: #fff;
+      border: 1px solid #e5e7eb;
+      border-radius: 16px;
+      padding: 32px;
+      box-shadow: 0 12px 28px rgba(10, 18, 42, .12);
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 30px;
+      line-height: 1.1;
+    }
+    p {
+      color: #636466;
+      font-size: 16px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    dl {
+      display: grid;
+      grid-template-columns: max-content 1fr;
+      gap: 12px 20px;
+      margin: 28px 0 0;
+    }
+    dt {
+      color: #636466;
+      font-weight: 600;
+    }
+    dd {
+      margin: 0;
+      font-weight: 700;
+    }
+    code {
+      padding: 2px 6px;
+      border-radius: 6px;
+      background: #f1f5f9;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 14px;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      width: fit-content;
+      min-height: 30px;
+      padding: 0 12px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 800;
+      margin-bottom: 18px;
+    }
+    .ok {
+      color: #116329;
+      background: #dff8e6;
+    }
+    .warn {
+      color: #8a4b00;
+      background: #fff0ce;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge ${badgeClass}">${statusText}</div>
+    <h1>Hermes WhatsApp Bridge</h1>
+    <p>Esta porta esta ativa e pronta para o Hermes usar o WhatsApp.</p>
+    <dl>
+      <dt>Status</dt>
+      <dd>${connectionState}</dd>
+      <dt>Modo</dt>
+      <dd>${WHATSAPP_MODE}</dd>
+      <dt>Fila</dt>
+      <dd>${messageQueue.length} mensagens</dd>
+      <dt>Ativo ha</dt>
+      <dd>${formatUptime(process.uptime())}</dd>
+      <dt>API</dt>
+      <dd><code>/health</code> <code>/messages</code> <code>/send</code></dd>
+    </dl>
+  </main>
+</body>
+</html>`;
+}
+
+app.get('/', (_req, res) => {
+  res.type('html').send(renderStatusPage());
 });
 
 // Poll for new messages (long-poll style)

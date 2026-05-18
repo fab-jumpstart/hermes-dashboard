@@ -71,6 +71,7 @@ export const es: Translations = {
       chat: "Chat",
       config: "Configuración",
       cron: "Cron",
+      codes: "Codes",
       documentation: "Documentación",
       keys: "Claves",
       logs: "Registros",

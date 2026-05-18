@@ -1,866 +1,1753 @@
-/**
- * ChatPage — embeds `hermes --tui` inside the dashboard.
- *
- *   <div host> (dashboard chrome)                                         .
- *     └─ <div wrapper> (rounded, dark bg, padded — the "terminal window"  .
- *         look that gives the page a distinct visual identity)            .
- *         └─ @xterm/xterm Terminal (WebGL renderer, Unicode 11 widths)    .
- *              │ onData      keystrokes → WebSocket → PTY master          .
- *              │ onResize    terminal resize → `\x1b[RESIZE:cols;rows]`   .
- *              │ write(data) PTY output bytes → VT100 parser              .
- *              ▼                                                          .
- *     WebSocket /api/pty?token=<session>                                  .
- *          ▼                                                              .
- *     FastAPI pty_ws  (hermes_cli/web_server.py)                          .
- *          ▼                                                              .
- *     POSIX PTY → `node ui-tui/dist/entry.js` → tui_gateway + AIAgent     .
- */
-
-import { FitAddon } from "@xterm/addon-fit";
-import { Unicode11Addon } from "@xterm/addon-unicode11";
-import { WebLinksAddon } from "@xterm/addon-web-links";
-import { WebglAddon } from "@xterm/addon-webgl";
-import { Terminal } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
+import { Badge } from "@nous-research/ui/ui/components/badge";
 import { Button } from "@nous-research/ui/ui/components/button";
-import { Typography } from "@/components/NouiTypography";
-import { cn } from "@/lib/utils";
-import { Copy, PanelRight, X } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { useSearchParams } from "react-router-dom";
-
-import { ChatSidebar } from "@/components/ChatSidebar";
-import { usePageHeader } from "@/contexts/usePageHeader";
-import { useI18n } from "@/i18n";
+import { Markdown } from "@/components/Markdown";
 import { api } from "@/lib/api";
+import { HERMES_BASE_PATH } from "@/lib/api";
+import { GatewayClient, type ConnectionState } from "@/lib/gatewayClient";
+import { executeSlash } from "@/lib/slashExec";
+import { cn } from "@/lib/utils";
 import { PluginSlot } from "@/plugins";
+import {
+  AlertCircle,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  FileText,
+  Image as ImageIcon,
+  ListChecks,
+  Loader2,
+  Music2,
+  PanelRight,
+  Paperclip,
+  Plus,
+  Send,
+  Sparkles,
+  Square,
+  Wrench,
+  X,
+} from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type DragEvent as ReactDragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
+import { createPortal } from "react-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 
-function buildWsUrl(
-  token: string,
-  resume: string | null,
-  channel: string,
-): string {
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const qs = new URLSearchParams({ token, channel });
-  if (resume) qs.set("resume", resume);
-  return `${proto}//${window.location.host}/api/pty?${qs.toString()}`;
+type ChatRole = "user" | "assistant" | "system" | "tool";
+type AttachmentKind = "image" | "audio" | "file";
+type AttachmentStatus = "uploading" | "ready" | "error";
+
+interface ChatAttachment {
+  id: string;
+  name: string;
+  size: number;
+  mimeType: string;
+  kind: AttachmentKind;
+  status: AttachmentStatus;
+  path?: string;
+  objectUrl?: string;
+  error?: string;
 }
 
-// Channel id ties this chat tab's PTY child (publisher) to its sidebar
-// (subscriber).  Generated once per mount so a tab refresh starts a fresh
-// channel — the previous PTY child terminates with the old WS, and its
-// channel auto-evicts when no subscribers remain.
-function generateChannelId(): string {
-  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-    return crypto.randomUUID();
-  }
-  return `chat-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
+interface ChatMessage {
+  id: string;
+  role: ChatRole;
+  text: string;
+  streaming?: boolean;
+  attachments?: ChatAttachment[];
 }
 
-// Colors for the terminal body.  Matches the dashboard's dark teal canvas
-// with cream foreground — we intentionally don't pick monokai or a loud
-// theme, because the TUI's skin engine already paints the content; the
-// terminal chrome just needs to sit quietly inside the dashboard.
-const TERMINAL_THEME = {
-  background: "#0d2626",
-  foreground: "#f0e6d2",
-  cursor: "#f0e6d2",
-  cursorAccent: "#0d2626",
-  selectionBackground: "#f0e6d244",
+interface SessionInfo {
+  cwd?: string;
+  model?: string;
+  provider?: string;
+  session_key?: string;
+  credential_warning?: string;
+}
+
+interface ResumeMessage {
+  role?: string;
+  text?: string;
+  name?: string;
+  context?: string;
+}
+
+interface ActiveTool {
+  tool_id: string;
+  name: string;
+  context: string;
+  started_at: number;
+}
+
+interface CompletedTool {
+  tool_id: string;
+  name: string;
+  duration_s?: number;
+  summary?: string;
+}
+
+interface SidebarTodo {
+  id: string;
+  content: string;
+  status: "pending" | "in_progress" | "completed" | "cancelled";
+}
+
+interface ActivityItem {
+  id: string;
+  kind: string;
+  text: string;
+  ts: number;
+}
+
+const SIDEBAR_STORAGE_KEY = "hermes.dashboard.chat.sidebar";
+
+interface UploadResponse {
+  ok: boolean;
+  name: string;
+  path: string;
+  size: number;
+  content_type: string;
+  kind: AttachmentKind;
+}
+
+const STATE_LABEL: Record<ConnectionState, string> = {
+  idle: "idle",
+  connecting: "conectando",
+  open: "online",
+  closed: "offline",
+  error: "erro",
 };
 
-/**
- * CSS width for xterm font tiers.
- *
- * Prefer the terminal host's `clientWidth` — Chrome DevTools device mode often
- * keeps `window.innerWidth` at the full desktop value while the *drawn* layout
- * is phone-sized, which made us pick desktop font sizes (~14px) and look huge.
- */
-function terminalTierWidthPx(host: HTMLElement | null): number {
-  if (typeof window === "undefined") return 1280;
-  const fromHost = host?.clientWidth ?? 0;
-  if (fromHost > 2) return Math.round(fromHost);
-  const doc = document.documentElement?.clientWidth ?? 0;
-  const vv = window.visualViewport;
-  const inner = window.innerWidth;
-  const vvw = vv?.width ?? inner;
-  const layout = Math.min(inner, vvw, doc > 0 ? doc : inner);
-  return Math.max(1, Math.round(layout));
+const STATE_TONE: Record<
+  ConnectionState,
+  "secondary" | "warning" | "success" | "destructive"
+> = {
+  idle: "secondary",
+  connecting: "warning",
+  open: "success",
+  closed: "secondary",
+  error: "destructive",
+};
+
+const CHAT_ACTIVE_SESSION_KEY = "hermes.dashboard.chat.activeSession";
+const CHAT_MESSAGES_PREFIX = "hermes.dashboard.chat.messages.";
+const CHAT_MESSAGE_CACHE_LIMIT = 200;
+
+function uid(prefix: string) {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
-function terminalFontSizeForWidth(layoutWidthPx: number): number {
-  if (layoutWidthPx < 300) return 7;
-  if (layoutWidthPx < 360) return 8;
-  if (layoutWidthPx < 420) return 9;
-  if (layoutWidthPx < 520) return 10;
-  if (layoutWidthPx < 720) return 11;
-  if (layoutWidthPx < 1024) return 12;
-  return 14;
+function compactModelName(model?: string) {
+  return (model || "Hermes").split("/").slice(-1)[0] || "Hermes";
 }
 
-function terminalLineHeightForWidth(layoutWidthPx: number): number {
-  return layoutWidthPx < 1024 ? 1.02 : 1.15;
+function formatBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function fileKind(file: File): AttachmentKind {
+  const type = file.type.toLowerCase();
+  if (type.startsWith("image/")) return "image";
+  if (type.startsWith("audio/")) return "audio";
+
+  const ext = file.name.split(".").pop()?.toLowerCase() || "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif", "heic"].includes(ext)) {
+    return "image";
+  }
+  if (["mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac", "webm"].includes(ext)) {
+    return "audio";
+  }
+  return "file";
+}
+
+function dragHasFiles(event: ReactDragEvent<HTMLElement>) {
+  return Array.from(event.dataTransfer?.types || []).includes("Files");
+}
+
+function normalizeMessageText(text: string) {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+function resumeMessagesToChat(messages: ResumeMessage[]): ChatMessage[] {
+  return messages
+    .map((m): ChatMessage | null => {
+      if (m.role === "user") {
+        return { id: uid("resume-user"), role: "user", text: m.text || "" };
+      }
+      if (m.role === "assistant") {
+        return { id: uid("resume-assistant"), role: "assistant", text: m.text || "" };
+      }
+      if (m.role === "tool") {
+        const label = m.name ? `Tool: ${m.name}` : "Tool";
+        const detail = m.context ? `${label}\n${m.context}` : label;
+        return { id: uid("resume-tool"), role: "tool", text: detail };
+      }
+      return null;
+    })
+    .filter((m): m is ChatMessage => Boolean(m && m.text.trim()));
+}
+
+function dedupeAssistantMessages(messages: ChatMessage[]) {
+  return messages.reduce<ChatMessage[]>((acc, message) => {
+    const previous = acc[acc.length - 1];
+    const sameAssistantText =
+      previous?.role === "assistant" &&
+      message.role === "assistant" &&
+      normalizeMessageText(previous.text) &&
+      normalizeMessageText(previous.text) === normalizeMessageText(message.text);
+
+    if (sameAssistantText) {
+      acc[acc.length - 1] = {
+        ...message,
+        id: previous.id,
+        streaming: Boolean(previous.streaming && message.streaming),
+      };
+      return acc;
+    }
+
+    acc.push(message);
+    return acc;
+  }, []);
+}
+
+function readActiveChatSession() {
+  if (typeof window === "undefined") return "";
+  try {
+    return window.localStorage.getItem(CHAT_ACTIVE_SESSION_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function rememberActiveChatSession(sessionKey: string) {
+  if (typeof window === "undefined" || !sessionKey) return;
+  try {
+    window.localStorage.setItem(CHAT_ACTIVE_SESSION_KEY, sessionKey);
+  } catch {
+    // Local storage is only a convenience cache; the SQLite session store is authoritative.
+  }
+}
+
+function chatMessageCacheKey(sessionKey: string) {
+  return `${CHAT_MESSAGES_PREFIX}${sessionKey}`;
+}
+
+function serializableMessages(messages: ChatMessage[]) {
+  return dedupeAssistantMessages(messages)
+    .slice(-CHAT_MESSAGE_CACHE_LIMIT)
+    .map((message) => ({
+      ...message,
+      streaming: false,
+      attachments: message.attachments?.map(({ objectUrl: _objectUrl, ...attachment }) => attachment),
+    }));
+}
+
+function cacheChatMessages(sessionKey: string, messages: ChatMessage[]) {
+  if (typeof window === "undefined" || !sessionKey) return;
+  try {
+    window.localStorage.setItem(
+      chatMessageCacheKey(sessionKey),
+      JSON.stringify(serializableMessages(messages)),
+    );
+  } catch {
+    // Best-effort cache; full transcripts are still saved by Hermes itself.
+  }
+}
+
+function readCachedChatMessages(sessionKey: string): ChatMessage[] {
+  if (typeof window === "undefined" || !sessionKey) return [];
+  try {
+    const raw = window.localStorage.getItem(chatMessageCacheKey(sessionKey));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+
+    return parsed
+      .map((item): ChatMessage | null => {
+        if (!item || typeof item !== "object") return null;
+        const role = (item as { role?: string }).role;
+        if (!["user", "assistant", "system", "tool"].includes(role || "")) return null;
+        const text = typeof (item as { text?: unknown }).text === "string" ? (item as { text: string }).text : "";
+        const id = typeof (item as { id?: unknown }).id === "string" ? (item as { id: string }).id : uid(role || "msg");
+        const attachments = Array.isArray((item as { attachments?: unknown }).attachments)
+          ? ((item as { attachments: ChatAttachment[] }).attachments || []).filter(Boolean)
+          : undefined;
+        return {
+          id,
+          role: role as ChatRole,
+          text,
+          streaming: false,
+          attachments,
+        };
+      })
+      .filter((item): item is ChatMessage => Boolean(item));
+  } catch {
+    return [];
+  }
+}
+
+async function uploadChatAttachment(file: File): Promise<UploadResponse> {
+  const token = window.__HERMES_SESSION_TOKEN__ || "";
+  if (!token) throw new Error("Token da sessao indisponivel.");
+
+  const headers = new Headers();
+  headers.set("X-Hermes-Session-Token", token);
+  headers.set("X-Hermes-Filename", encodeURIComponent(file.name || "attachment"));
+  headers.set("Content-Type", file.type || "application/octet-stream");
+
+  const response = await fetch(`${HERMES_BASE_PATH}/api/chat/uploads`, {
+    method: "POST",
+    headers,
+    body: file,
+  });
+
+  if (!response.ok) {
+    const text = await response.text().catch(() => response.statusText);
+    let message = text || response.statusText;
+    try {
+      const parsed = JSON.parse(text) as { detail?: string };
+      message = parsed.detail || message;
+    } catch {
+      // Keep the raw response text when it is not JSON.
+    }
+    throw new Error(message);
+  }
+
+  return response.json() as Promise<UploadResponse>;
+}
+
+function attachmentPromptNote(attachment: ChatAttachment) {
+  const details = [
+    `Nome: ${attachment.name}`,
+    attachment.path ? `Caminho local: ${attachment.path}` : null,
+    attachment.mimeType ? `Tipo: ${attachment.mimeType}` : null,
+    `Tamanho: ${formatBytes(attachment.size)}`,
+  ].filter(Boolean);
+
+  if (attachment.kind === "audio") {
+    return [
+      "[Audio anexado pelo usuario]",
+      ...details,
+      "Se o conteudo do audio for relevante, transcreva esse arquivo local antes de responder.",
+    ].join("\n");
+  }
+
+  return ["[Arquivo anexado pelo usuario]", ...details].join("\n");
+}
+
+async function buildPromptWithAttachments(
+  client: GatewayClient,
+  sessionId: string,
+  text: string,
+  attachments: ChatAttachment[],
+) {
+  const notes: string[] = [];
+  const imageNames: string[] = [];
+
+  for (const attachment of attachments) {
+    if (!attachment.path) continue;
+
+    if (attachment.kind === "image") {
+      try {
+        await client.request(
+          "image.attach",
+          { session_id: sessionId, path: attachment.path },
+          30_000,
+        );
+        imageNames.push(attachment.name);
+      } catch (err) {
+        notes.push(
+          [
+            "[Imagem anexada pelo usuario]",
+            `Nome: ${attachment.name}`,
+            `Caminho local: ${attachment.path}`,
+            `Aviso: nao consegui conectar a imagem nativamente (${err instanceof Error ? err.message : String(err)}).`,
+          ].join("\n"),
+        );
+      }
+      continue;
+    }
+
+    notes.push(attachmentPromptNote(attachment));
+  }
+
+  const imageOnlyPrompt =
+    imageNames.length && !text.trim()
+      ? `Analise ${imageNames.length === 1 ? "a imagem anexada" : "as imagens anexadas"}: ${imageNames.join(", ")}.`
+      : "";
+
+  return [text.trim(), imageOnlyPrompt, ...notes].filter(Boolean).join("\n\n");
 }
 
 export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-  const termRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  // Exposed to the main metrics-sync effect so it can refit the terminal
-  // the moment `isActive` flips back to true (display:none → display:flex
-  // collapses the host's box, so ResizeObserver never fires on return).
-  const syncMetricsRef = useRef<(() => void) | null>(null);
-  const [searchParams, setSearchParams] = useSearchParams();
-  // Lazy-init: the missing-token check happens at construction so the effect
-  // body doesn't have to setState (React 19's set-state-in-effect rule).
+  const [searchParams] = useSearchParams();
+  const navigate = useNavigate();
+  const resumeParam = searchParams.get("resume");
+  const [gw, setGw] = useState<GatewayClient | null>(null);
+  const [state, setState] = useState<ConnectionState>("idle");
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [persistentSessionId, setPersistentSessionId] = useState<string | null>(() =>
+    resumeParam || readActiveChatSession() || null,
+  );
+  const [info, setInfo] = useState<SessionInfo>({});
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [draft, setDraft] = useState("");
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [activeTools, setActiveTools] = useState<Map<string, ActiveTool>>(new Map());
+  const [toolHistory, setToolHistory] = useState<CompletedTool[]>([]);
+  const [sidebarTodos, setSidebarTodos] = useState<SidebarTodo[]>([]);
+  const [reasoning, setReasoning] = useState("");
+  const [reasoningStreaming, setReasoningStreaming] = useState(false);
+  const [activityFeed, setActivityFeed] = useState<ActivityItem[]>([]);
+  const [toolHistoryExpanded, setToolHistoryExpanded] = useState(false);
+  const [reasoningExpanded, setReasoningExpanded] = useState(false);
   const [banner, setBanner] = useState<string | null>(() =>
     typeof window !== "undefined" && !window.__HERMES_SESSION_TOKEN__
-      ? "Session token unavailable. Open this page through `hermes dashboard`, not directly."
+      ? "Token da sessao indisponivel. Abra pelo dashboard do Hermes."
       : null,
   );
-  const [copyState, setCopyState] = useState<"idle" | "copied">("idle");
-  const copyResetRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // Raw state for the mobile side-sheet + a derived value that force-
-  // closes whenever the chat tab isn't active.  The *derived* value is
-  // what side-effects (body-scroll lock, keydown listener, portal render)
-  // key on — that way switching to another tab triggers the effect's
-  // cleanup, releasing the scroll-lock on /sessions etc.  Returning to
-  // /chat re-runs the effect (derived flips back to true) and re-locks.
-  // Keying on the raw state would leak the body.overflow="hidden" across
-  // tabs because the dep wouldn't change on tab switch.
-  const [mobilePanelOpenRaw, setMobilePanelOpenRaw] = useState(false);
-  const mobilePanelOpen = isActive && mobilePanelOpenRaw;
-  const { setEnd } = usePageHeader();
-  const { t } = useI18n();
-  const closeMobilePanel = useCallback(() => setMobilePanelOpenRaw(false), []);
-  const modelToolsLabel = useMemo(
-    () => `${t.app.modelToolsSheetTitle} ${t.app.modelToolsSheetSubtitle}`,
-    [t.app.modelToolsSheetSubtitle, t.app.modelToolsSheetTitle],
-  );
+  const [pendingClarifyId, setPendingClarifyId] = useState<string | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const objectUrlsRef = useRef<Set<string>>(new Set());
+  const currentAssistantRef = useRef<string | null>(null);
+  const sessionIdRef = useRef<string | null>(null);
+  const persistentSessionIdRef = useRef<string | null>(resumeParam || readActiveChatSession() || null);
+  const sidebarOpenRef = useRef(false);
+  const dragDepthRef = useRef(0);
+  const [dragActive, setDragActive] = useState(false);
   const [portalRoot] = useState<HTMLElement | null>(() =>
     typeof document !== "undefined" ? document.body : null,
   );
-  const [narrow, setNarrow] = useState(() =>
-    typeof window !== "undefined"
-      ? window.matchMedia("(max-width: 1023px)").matches
-      : false,
+
+  const appendMessage = useCallback((message: Omit<ChatMessage, "id">) => {
+    const id = uid(message.role);
+    setMessages((prev) => [...prev, { ...message, id }]);
+    return id;
+  }, []);
+
+  const appendSystem = useCallback(
+    (text: string) => appendMessage({ role: "system", text }),
+    [appendMessage],
   );
 
-  // The dashboard keeps ChatPage mounted persistently so the PTY survives tab
-  // switches. That is great for ordinary /chat navigation, but it means query
-  // param changes do NOT remount the component. Resume-in-chat from the
-  // Sessions page relies on `/chat?resume=<id>` changing at runtime, so we must
-  // treat the current resume target as part of the PTY identity and rebuild the
-  // terminal session when it changes.
-  const resumeParam = searchParams.get("resume");
-  const channel = useMemo(() => generateChannelId(), [resumeParam]);
+  const updateCurrentAssistant = useCallback((text: string, streaming: boolean) => {
+    setMessages((prev) => {
+      let target = currentAssistantRef.current;
+      if (!target || !prev.some((m) => m.id === target)) {
+        const lastStreaming = [...prev].reverse().find((m) => m.role === "assistant" && m.streaming);
+        if (lastStreaming) target = lastStreaming.id;
+      }
+
+      if (!target || !prev.some((m) => m.id === target)) {
+        const finalText = normalizeMessageText(text);
+        const lastAssistant = [...prev].reverse().find((m) => m.role === "assistant");
+        if (
+          !streaming &&
+          finalText &&
+          lastAssistant &&
+          normalizeMessageText(lastAssistant.text) === finalText
+        ) {
+          return dedupeAssistantMessages(
+            prev.map((m) => (m.id === lastAssistant.id ? { ...m, streaming: false } : m)),
+          );
+        }
+
+        target = uid("assistant");
+        currentAssistantRef.current = target;
+        return dedupeAssistantMessages([
+          ...prev,
+          { id: target, role: "assistant", text, streaming },
+        ]);
+      }
+
+      currentAssistantRef.current = target;
+      return dedupeAssistantMessages(
+        prev.map((m) => (m.id === target ? { ...m, text: text || m.text, streaming } : m)),
+      );
+    });
+  }, []);
 
   useEffect(() => {
-    if (!resumeParam) return;
+    sessionIdRef.current = sessionId;
+  }, [sessionId]);
 
+  useEffect(() => {
+    sidebarOpenRef.current = sidebarOpen;
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    persistentSessionIdRef.current = persistentSessionId;
+    if (persistentSessionId) rememberActiveChatSession(persistentSessionId);
+  }, [persistentSessionId]);
+
+  useEffect(() => {
+    if (persistentSessionId && messages.length > 0) {
+      cacheChatMessages(persistentSessionId, messages);
+    }
+  }, [messages, persistentSessionId]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }, [messages, isActive]);
+
+  useEffect(() => {
+    if (!isActive) return;
+    inputRef.current?.focus();
+  }, [isActive]);
+
+  useEffect(() => {
+    const objectUrls = objectUrlsRef.current;
+    return () => {
+      for (const url of objectUrls) URL.revokeObjectURL(url);
+      objectUrls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
+    const client = new GatewayClient();
+    setGw(client);
+    const unsubs: Array<() => void> = [];
 
-    api
-      .getSessionLatestDescendant(resumeParam)
-      .then((res) => {
-        if (cancelled || !res.session_id || res.session_id === resumeParam) {
+    unsubs.push(client.onState((next) => !cancelled && setState(next)));
+    unsubs.push(
+      client.on<SessionInfo>("session.info", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id) {
+          setSessionId(ev.session_id);
+          sessionIdRef.current = ev.session_id;
+        }
+        if (ev.payload) {
+          setInfo((prev) => ({ ...prev, ...ev.payload }));
+          if (ev.payload.session_key) {
+            setPersistentSessionId(ev.payload.session_key);
+            persistentSessionIdRef.current = ev.payload.session_key;
+            rememberActiveChatSession(ev.payload.session_key);
+          }
+        }
+      }),
+    );
+    unsubs.push(
+      client.on("message.start", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        setBusy(true);
+        setMessages((prev) => {
+          const current = currentAssistantRef.current;
+          if (current && prev.some((m) => m.id === current && m.role === "assistant" && m.streaming)) {
+            return prev;
+          }
+          const id = uid("assistant");
+          currentAssistantRef.current = id;
+          return [...prev, { id, role: "assistant", text: "", streaming: true }];
+        });
+      }),
+    );
+    unsubs.push(
+      client.on<{ text?: string }>("message.delta", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        const text = ev.payload?.text || "";
+        if (!text) return;
+        setMessages((prev) => {
+          let target = currentAssistantRef.current;
+          if (!target || !prev.some((m) => m.id === target)) {
+            target = uid("assistant");
+            currentAssistantRef.current = target;
+            return [...prev, { id: target, role: "assistant", text, streaming: true }];
+          }
+          return prev.map((m) =>
+            m.id === target ? { ...m, text: `${m.text}${text}`, streaming: true } : m,
+          );
+        });
+      }),
+    );
+    unsubs.push(
+      client.on<{ text?: string; warning?: string }>("message.complete", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        updateCurrentAssistant(ev.payload?.text || "", false);
+        currentAssistantRef.current = null;
+        setBusy(false);
+        if (ev.payload?.warning) appendSystem(ev.payload.warning);
+      }),
+    );
+    unsubs.push(
+      client.on<{ name?: string; context?: string; tool_id?: string }>("tool.start", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        const name = ev.payload?.name || "tool";
+        const tool_id = ev.payload?.tool_id || uid("tool");
+        appendMessage({
+          role: "tool",
+          text: ev.payload?.context ? `${name}\n${ev.payload.context}` : name,
+        });
+        if (sidebarOpenRef.current) {
+          setActiveTools((prev) => {
+            const next = new Map(prev);
+            next.set(tool_id, {
+              tool_id,
+              name,
+              context: ev.payload?.context || "",
+              started_at: Date.now(),
+            });
+            return next;
+          });
+        }
+      }),
+    );
+    unsubs.push(
+      client.on<{
+        tool_id?: string;
+        name?: string;
+        duration_s?: number;
+        summary?: string;
+        todos?: SidebarTodo[];
+      }>("tool.complete", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        const tool_id = ev.payload?.tool_id;
+        if (tool_id) {
+          setActiveTools((prev) => {
+            const next = new Map(prev);
+            next.delete(tool_id);
+            return next;
+          });
+          setToolHistory((prev) => {
+            const entry: CompletedTool = {
+              tool_id,
+              name: ev.payload?.name || "tool",
+              duration_s: ev.payload?.duration_s,
+              summary: ev.payload?.summary,
+            };
+            const next = [entry, ...prev].slice(0, 50);
+            return next;
+          });
+        }
+        if (ev.payload?.todos?.length) {
+          setSidebarTodos(ev.payload.todos);
+        }
+      }),
+    );
+    unsubs.push(
+      client.on<{ name?: string; preview?: string }>("tool.progress", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        // progress updates are lightweight — just append to feed
+      }),
+    );
+    unsubs.push(
+      client.on<{ text?: string }>("reasoning.delta", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        setReasoningStreaming(true);
+        setReasoning((prev) => prev + (ev.payload?.text || ""));
+      }),
+    );
+    unsubs.push(
+      client.on<{ text?: string }>("reasoning.available", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        if (ev.payload?.text) {
+          setReasoning(ev.payload.text);
+          setReasoningStreaming(false);
+        }
+      }),
+    );
+    unsubs.push(
+      client.on<{ text?: string }>("thinking.delta", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        setReasoningStreaming(true);
+        setReasoning((prev) => prev + (ev.payload?.text || ""));
+      }),
+    );
+    unsubs.push(
+      client.on<{ kind?: string; text?: string }>("status.update", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        if (ev.payload?.text) {
+          setActivityFeed((prev) => {
+            const item: ActivityItem = {
+              id: uid("activity"),
+              kind: ev.payload?.kind || "info",
+              text: ev.payload?.text || "",
+              ts: Date.now(),
+            };
+            return [item, ...prev].slice(0, 20);
+          });
+        }
+      }),
+    );
+    unsubs.push(
+      client.on<{ message?: string }>("error", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        appendSystem(ev.payload?.message || "Erro no Hermes.");
+        setBusy(false);
+      }),
+    );
+    unsubs.push(
+      client.on<{ question?: string; choices?: string[]; request_id?: string }>(
+        "clarify.request",
+        (ev) => {
+          if (cancelled) return;
+          if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+          setPendingClarifyId(ev.payload?.request_id || null);
+          appendSystem(
+            [
+              ev.payload?.question || "Hermes precisa de uma resposta sua.",
+              ...(ev.payload?.choices?.length ? [`Opcoes: ${ev.payload.choices.join(", ")}`] : []),
+            ].join("\n"),
+          );
+          setBusy(false);
+        },
+      ),
+    );
+    unsubs.push(
+      client.on<{ command?: string; description?: string }>("approval.request", (ev) => {
+        if (cancelled) return;
+        if (ev.session_id && ev.session_id !== sessionIdRef.current) return;
+        appendSystem(
+          `Aprovacao pendente: ${ev.payload?.command || "acao"}\n${ev.payload?.description || "Digite /approve ou /deny."}`,
+        );
+        setBusy(false);
+      }),
+    );
+
+    client
+      .connect()
+      .then(async () => {
+        if (cancelled) return;
+        const rememberedSession = resumeParam || readActiveChatSession();
+        if (rememberedSession) {
+          let targetSession = rememberedSession;
+          try {
+            const latest = await api.getSessionLatestDescendant(rememberedSession);
+            targetSession = latest.session_id || rememberedSession;
+          } catch {
+            targetSession = rememberedSession;
+          }
+
+          if (cancelled) return;
+
+          const resumed = await client.request<{
+            session_id: string;
+            resumed?: string;
+            messages?: ResumeMessage[];
+            info?: SessionInfo;
+          }>("session.resume", { session_id: targetSession, cols: 100 });
+          if (cancelled) return;
+          setSessionId(resumed.session_id);
+          sessionIdRef.current = resumed.session_id;
+          const persistentKey = resumed.info?.session_key || resumed.resumed || targetSession;
+          setPersistentSessionId(persistentKey);
+          persistentSessionIdRef.current = persistentKey;
+          rememberActiveChatSession(persistentKey);
+          if (resumed.info) setInfo((prev) => ({ ...prev, ...resumed.info }));
+          if (resumed.messages?.length) {
+            setMessages(resumeMessagesToChat(resumed.messages));
+          } else {
+            setMessages(readCachedChatMessages(persistentKey));
+          }
           return;
         }
 
-        const next = new URLSearchParams(searchParams);
-        next.set("resume", res.session_id);
-        setSearchParams(next, { replace: true });
+        const created = await client.request<{ session_id: string; info?: SessionInfo }>(
+          "session.create",
+          { cols: 100 },
+        );
+        if (cancelled) return;
+        setSessionId(created.session_id);
+        sessionIdRef.current = created.session_id;
+        const persistentKey = created.info?.session_key || created.session_id;
+        setPersistentSessionId(persistentKey);
+        persistentSessionIdRef.current = persistentKey;
+        rememberActiveChatSession(persistentKey);
+        setMessages(readCachedChatMessages(persistentKey));
+        if (created.info) setInfo((prev) => ({ ...prev, ...created.info }));
       })
-      .catch(() => {
-        // Best-effort: old servers or missing sessions should not block chat.
+      .catch((err: Error) => {
+        if (!cancelled) {
+          if (resumeParam || readActiveChatSession()) {
+            void client
+              .request<{ session_id: string; info?: SessionInfo }>("session.create", { cols: 100 })
+              .then((created) => {
+                if (cancelled) return;
+                setSessionId(created.session_id);
+                sessionIdRef.current = created.session_id;
+                const persistentKey = created.info?.session_key || created.session_id;
+                setPersistentSessionId(persistentKey);
+                persistentSessionIdRef.current = persistentKey;
+                rememberActiveChatSession(persistentKey);
+                setMessages([]);
+                if (created.info) setInfo((prev) => ({ ...prev, ...created.info }));
+                setBanner(null);
+              })
+              .catch(() => {
+                if (!cancelled) {
+                  setBanner(err.message);
+                  setState("error");
+                }
+              });
+          } else {
+            setBanner(err.message);
+            setState("error");
+          }
+        }
       });
 
     return () => {
       cancelled = true;
+      unsubs.forEach((off) => off());
+      client.close();
     };
-  }, [resumeParam, searchParams, setSearchParams]);
+  }, [appendMessage, appendSystem, resumeParam, updateCurrentAssistant]);
 
-  useEffect(() => {
-    const mql = window.matchMedia("(max-width: 1023px)");
-    const sync = () => setNarrow(mql.matches);
-    sync();
-    mql.addEventListener("change", sync);
-    return () => mql.removeEventListener("change", sync);
+  const queueAttachments = useCallback((files: File[]) => {
+    const selected = files.filter(Boolean);
+    if (!selected.length) return;
+
+    const queued = selected.map((file) => {
+      const kind = fileKind(file);
+      const objectUrl = kind === "image" || kind === "audio" ? URL.createObjectURL(file) : undefined;
+      if (objectUrl) objectUrlsRef.current.add(objectUrl);
+
+      return {
+        file,
+        attachment: {
+          id: uid("attachment"),
+          name: file.name || "attachment",
+          size: file.size,
+          mimeType: file.type || "application/octet-stream",
+          kind,
+          status: "uploading" as const,
+          objectUrl,
+        },
+      };
+    });
+
+    setPendingAttachments((prev) => [...prev, ...queued.map(({ attachment }) => attachment)]);
+
+    queued.forEach(({ file, attachment }) => {
+      uploadChatAttachment(file)
+        .then((uploaded) => {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === attachment.id
+                ? {
+                    ...item,
+                    name: uploaded.name || item.name,
+                    size: uploaded.size || item.size,
+                    mimeType: uploaded.content_type || item.mimeType,
+                    kind: uploaded.kind || item.kind,
+                    path: uploaded.path,
+                    status: "ready",
+                  }
+                : item,
+            ),
+          );
+        })
+        .catch((err) => {
+          setPendingAttachments((prev) =>
+            prev.map((item) =>
+              item.id === attachment.id
+                ? {
+                    ...item,
+                    status: "error",
+                    error: err instanceof Error ? err.message : String(err),
+                  }
+                : item,
+            ),
+          );
+      });
+    });
   }, []);
 
-  useEffect(() => {
-    if (!mobilePanelOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeMobilePanel();
-    };
-    document.addEventListener("keydown", onKey);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      document.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [mobilePanelOpen, closeMobilePanel]);
+  const handleAttachmentSelect = useCallback(
+    (files: FileList | null) => {
+      queueAttachments(Array.from(files || []));
+    },
+    [queueAttachments],
+  );
 
-  useEffect(() => {
-    const mql = window.matchMedia("(min-width: 1024px)");
-    const onChange = (e: MediaQueryListEvent) => {
-      if (e.matches) setMobilePanelOpenRaw(false);
-    };
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
+  const removePendingAttachment = useCallback((id: string) => {
+    setPendingAttachments((prev) => {
+      const attachment = prev.find((item) => item.id === id);
+      if (attachment?.objectUrl) {
+        URL.revokeObjectURL(attachment.objectUrl);
+        objectUrlsRef.current.delete(attachment.objectUrl);
+      }
+      return prev.filter((item) => item.id !== id);
+    });
   }, []);
 
-  useEffect(() => {
-    // When hidden (non-chat tab) we must not register the header button —
-    // another page owns the header's end slot at that point.
-    if (!isActive) {
-      setEnd(null);
-      return;
-    }
-    if (!narrow) {
-      setEnd(null);
-      return;
-    }
-    setEnd(
-      <Button
-        ghost
-        onClick={() => setMobilePanelOpenRaw(true)}
-        aria-expanded={mobilePanelOpen}
-        aria-controls="chat-side-panel"
-        className={cn(
-          "shrink-0 rounded border border-current/20",
-          "px-2 py-1 text-[0.65rem] font-medium tracking-wide normal-case",
-          "text-midground/80 hover:text-midground hover:bg-midground/5",
-        )}
-      >
-        <span className="inline-flex items-center gap-1.5">
-          <PanelRight className="h-3 w-3 shrink-0" />
-          {modelToolsLabel}
-        </span>
-      </Button>,
-    );
-    return () => setEnd(null);
-  }, [isActive, narrow, mobilePanelOpen, modelToolsLabel, setEnd]);
+  const sendPrompt = useCallback(
+    async (text: string, attachments: ChatAttachment[] = []) => {
+      const client = gw;
+      const sid = sessionIdRef.current;
+      if (!client || !sid) return;
+      const promptText = await buildPromptWithAttachments(client, sid, text, attachments);
+      appendMessage({ role: "user", text, attachments });
+      setBusy(true);
+      await client.request(
+        "prompt.submit",
+        { session_id: sid, text: promptText || "Analise os anexos enviados." },
+        5_000,
+      );
+    },
+    [appendMessage, gw],
+  );
 
-  const handleCopyLast = () => {
-    const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-    // Send the slash as a burst, wait long enough for Ink's tokenizer to
-    // emit a keypress event for each character (not coalesce them into a
-    // paste), then send Return as its own event.  The timing here is
-    // empirical — 100ms is safely past Node's default stdin coalescing
-    // window and well inside UI responsiveness.
-    ws.send("/copy");
-    setTimeout(() => {
-      const s = wsRef.current;
-      if (s && s.readyState === WebSocket.OPEN) s.send("\r");
-    }, 100);
-    setCopyState("copied");
-    if (copyResetRef.current) clearTimeout(copyResetRef.current);
-    copyResetRef.current = setTimeout(() => setCopyState("idle"), 1500);
-    termRef.current?.focus();
+  const handleInterrupt = useCallback(async () => {
+    const client = gw;
+    const sid = sessionIdRef.current;
+    if (!client || !sid || state !== "open") return;
+
+    try {
+      await client.request("session.interrupt", { session_id: sid }, 10_000);
+      const currentAssistant = currentAssistantRef.current;
+      setMessages((prev) =>
+        prev.map((message) =>
+          message.id === currentAssistant && message.streaming
+            ? { ...message, text: message.text || "Interrompido.", streaming: false }
+            : message,
+        ),
+      );
+      currentAssistantRef.current = null;
+      setPendingClarifyId(null);
+      setBusy(false);
+      appendSystem("Acao interrompida.");
+    } catch (err) {
+      appendSystem(err instanceof Error ? err.message : String(err));
+    }
+  }, [appendSystem, gw, state]);
+
+  const startNewSession = useCallback(async () => {
+    const client = gw;
+    if (!client || state !== "open" || busy) return;
+
+    try {
+      const created = await client.request<{ session_id: string; info?: SessionInfo }>(
+        "session.create",
+        { cols: 100 },
+      );
+      setSessionId(created.session_id);
+      sessionIdRef.current = created.session_id;
+      const persistentKey = created.info?.session_key || created.session_id;
+      setPersistentSessionId(persistentKey);
+      persistentSessionIdRef.current = persistentKey;
+      rememberActiveChatSession(persistentKey);
+      setInfo(created.info || {});
+      setMessages([]);
+      setDraft("");
+      setPendingAttachments([]);
+      setPendingClarifyId(null);
+      setActiveTools(new Map());
+      setToolHistory([]);
+      setSidebarTodos([]);
+      setReasoning("");
+      setReasoningStreaming(false);
+      setActivityFeed([]);
+      currentAssistantRef.current = null;
+      navigate("/chat", { replace: true });
+    } catch (err) {
+      appendSystem(err instanceof Error ? err.message : String(err));
+    }
+  }, [appendSystem, busy, gw, navigate, state]);
+
+  const handleDragEnter = useCallback((event: ReactDragEvent<HTMLElement>) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  }, []);
+
+  const handleDragOver = useCallback((event: ReactDragEvent<HTMLElement>) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = state === "open" ? "copy" : "none";
+  }, [state]);
+
+  const handleDragLeave = useCallback((event: ReactDragEvent<HTMLElement>) => {
+    if (!dragHasFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  }, []);
+
+  const handleDrop = useCallback(
+    (event: ReactDragEvent<HTMLElement>) => {
+      if (!dragHasFiles(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      dragDepthRef.current = 0;
+      setDragActive(false);
+
+      if (state !== "open") {
+        appendSystem("Conecte o Hermes antes de anexar arquivos.");
+        return;
+      }
+
+      queueAttachments(Array.from(event.dataTransfer.files || []));
+    },
+    [appendSystem, queueAttachments, state],
+  );
+
+  const handleSubmit = useCallback(
+    async (event?: FormEvent) => {
+      event?.preventDefault();
+      const text = draft.trim();
+      const readyAttachments = pendingAttachments.filter(
+        (attachment) => attachment.status === "ready" && attachment.path,
+      );
+      const uploading = pendingAttachments.some((attachment) => attachment.status === "uploading");
+
+      if ((!text && !readyAttachments.length) || !gw || !sessionIdRef.current) return;
+      if (uploading) {
+        appendSystem("Aguarde o upload dos anexos terminar.");
+        return;
+      }
+      if (busy && !pendingClarifyId) return;
+      if (pendingClarifyId && readyAttachments.length) {
+        appendSystem("Responda a pergunta pendente em texto; os anexos continuam no composer.");
+        return;
+      }
+
+      setDraft("");
+      if (readyAttachments.length) {
+        const sentIds = new Set(readyAttachments.map((attachment) => attachment.id));
+        setPendingAttachments((prev) => prev.filter((attachment) => !sentIds.has(attachment.id)));
+      }
+
+      try {
+        if (pendingClarifyId) {
+          appendMessage({ role: "user", text });
+          await gw.request("clarify.respond", {
+            session_id: sessionIdRef.current,
+            request_id: pendingClarifyId,
+            answer: text,
+          });
+          setPendingClarifyId(null);
+          setBusy(true);
+          return;
+        }
+
+        if (text === "/approve" || text === "/deny") {
+          appendMessage({ role: "user", text });
+          await gw.request("approval.respond", {
+            session_id: sessionIdRef.current,
+            choice: text === "/approve" ? "allow_once" : "deny",
+          });
+          return;
+        }
+
+        if (text.startsWith("/") && readyAttachments.length === 0) {
+          if (text === "/sidebar" || text.startsWith("/sidebar ")) {
+            const arg = text.replace(/^\/sidebar\s*/, "").trim();
+            const next =
+              arg === "on" || arg === "true" || arg === "1"
+                ? true
+                : arg === "off" || arg === "false" || arg === "0"
+                  ? false
+                  : !sidebarOpen;
+            setSidebarOpen(next);
+            try {
+              window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+            } catch {
+              // non-critical
+            }
+            appendSystem(`sidebar ${next ? "ativada" : "desativada"}`);
+            return;
+          }
+          await executeSlash({
+            command: text,
+            sessionId: sessionIdRef.current,
+            gw,
+            callbacks: {
+              sys: appendSystem,
+              send: sendPrompt,
+            },
+          });
+          return;
+        }
+
+        await sendPrompt(text, readyAttachments);
+      } catch (err) {
+        appendSystem(err instanceof Error ? err.message : String(err));
+        setBusy(false);
+      }
+    },
+    [
+      appendMessage,
+      appendSystem,
+      busy,
+      draft,
+      gw,
+      pendingAttachments,
+      pendingClarifyId,
+      sendPrompt,
+      sidebarOpen,
+    ],
+  );
+
+  const onComposerKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    void handleSubmit();
   };
 
-  useEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
+  const welcome = useMemo(
+    () =>
+      messages.length === 0 && !banner
+        ? "Manda uma mensagem para o Hermes. Este chat e local, separado do WhatsApp."
+        : null,
+    [banner, messages.length],
+  );
+  const visibleMessages = useMemo(() => dedupeAssistantMessages(messages), [messages]);
+  const hasUploadingAttachments = pendingAttachments.some((attachment) => attachment.status === "uploading");
+  const hasReadyAttachments = pendingAttachments.some((attachment) => attachment.status === "ready");
+  const canSubmit =
+    state === "open" &&
+    !hasUploadingAttachments &&
+    Boolean(draft.trim() || hasReadyAttachments) &&
+    (!busy || Boolean(pendingClarifyId));
+  const canInterrupt = state === "open" && Boolean(sessionId) && busy && !pendingClarifyId;
 
-    const token = window.__HERMES_SESSION_TOKEN__;
-    // Banner already initialised above; just bail before wiring xterm/WS.
-    if (!token) {
-      return;
-    }
+  const todoProgress = useMemo(() => {
+    const total = sidebarTodos.length;
+    if (!total) return null;
+    const done = sidebarTodos.filter(
+      (t) => t.status === "completed" || t.status === "cancelled",
+    ).length;
+    return { done, total, pct: Math.round((done / total) * 100) };
+  }, [sidebarTodos]);
 
-    const tierW0 = terminalTierWidthPx(host);
-    const term = new Terminal({
-      allowProposedApi: true,
-      cursorBlink: true,
-      fontFamily:
-        "'JetBrains Mono', 'Cascadia Mono', 'Fira Code', 'MesloLGS NF', 'Source Code Pro', Menlo, Consolas, 'DejaVu Sans Mono', monospace",
-      fontSize: terminalFontSizeForWidth(tierW0),
-      lineHeight: terminalLineHeightForWidth(tierW0),
-      letterSpacing: 0,
-      fontWeight: "400",
-      fontWeightBold: "700",
-      macOptionIsMeta: true,
-      // Single-scroll-system experiment:
-      // let the inner Hermes TUI own transcript history/scroll behavior.
-      // The outer browser xterm should act as a display/input bridge only.
-      scrollback: 0,
-      theme: TERMINAL_THEME,
-    });
-    termRef.current = term;
+  const sidebar = useMemo(() => {
+    if (!sidebarOpen || !portalRoot) return null;
 
-    // --- Clipboard integration ---------------------------------------
-    //
-    // Three independent paths all route to the system clipboard:
-    //
-    //   1. **Selection → Ctrl+C (or Cmd+C on macOS).**  Ink's own handler
-    //      in useInputHandlers.ts turns Ctrl+C into a copy when the
-    //      terminal has a selection, then emits an OSC 52 escape.  Our
-    //      OSC 52 handler below decodes that escape and writes to the
-    //      browser clipboard — so the flow works just like it does in
-    //      `hermes --tui`.
-    //
-    //   2. **Ctrl/Cmd+Shift+C.**  Belt-and-suspenders shortcut that
-    //      operates directly on xterm's selection, useful if the TUI
-    //      ever stops listening (e.g. overlays / pickers) or if the user
-    //      has selected with the mouse outside of Ink's selection model.
-    //
-    //   3. **Ctrl/Cmd+Shift+V.**  Reads the system clipboard and feeds
-    //      it to the terminal as keyboard input.  xterm's paste() wraps
-    //      it with bracketed-paste if the host has that mode enabled.
-    //
-    // OSC 52 reads (terminal asking to read the clipboard) are not
-    // supported — that would let any content the TUI renders exfiltrate
-    // the user's clipboard.
-    term.parser.registerOscHandler(52, (data) => {
-      // Format: "<targets>;<base64 | '?'>"
-      const semi = data.indexOf(";");
-      if (semi < 0) return false;
-      const payload = data.slice(semi + 1);
-      if (payload === "?" || payload === "") return false; // read/clear — ignore
-      try {
-        const binary = atob(payload);
-        const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-        const text = new TextDecoder("utf-8").decode(bytes);
-        navigator.clipboard.writeText(text).catch((err) => {
-          // Most common reason: the Clipboard API requires a user gesture.
-          // This can fail when the OSC 52 response arrives outside the
-          // original keydown event's activation. Log to aid debugging.
-          console.warn("[dashboard clipboard] OSC 52 write failed:", err.message);
-        });
-      } catch (e) {
-        console.warn("[dashboard clipboard] malformed OSC 52 payload");
-      }
-      return true;
-    });
-
-    const isMac =
-      typeof navigator !== "undefined" && /Mac/i.test(navigator.platform);
-
-    term.attachCustomKeyEventHandler((ev) => {
-      if (ev.type !== "keydown") return true;
-
-      // Copy: Cmd+C on macOS, Ctrl+Shift+C on other platforms. Bare Ctrl+C
-      // is reserved for SIGINT to the TUI child — matches xterm / gnome-terminal /
-      // konsole / Windows Terminal. Ctrl+Shift+C only copies if a selection exists;
-      // without a selection it passes through to the TUI so agents can still
-      // react to the keypress.
-      // Paste: Cmd+Shift+V on macOS, Ctrl+Shift+V on others.
-      const copyModifier = isMac ? ev.metaKey : ev.ctrlKey && ev.shiftKey;
-      const pasteModifier = isMac ? ev.metaKey : ev.ctrlKey && ev.shiftKey;
-
-      if (copyModifier && ev.key.toLowerCase() === "c") {
-        const sel = term.getSelection();
-        if (sel) {
-          // Direct writeText inside the keydown handler preserves the user
-          // gesture — async round-trips through OSC 52 can lose activation
-          // and fail with "Document is not focused".
-          navigator.clipboard.writeText(sel).catch((err) => {
-            console.warn("[dashboard clipboard] direct copy failed:", err.message);
-          });
-          // Clear xterm.js's highlight after copy (matches gnome-terminal).
-          term.clearSelection();
-          ev.preventDefault();
-          return false;
-        }
-        // No selection → fall through so the TUI receives Ctrl+Shift+C
-        // (or the bare ev if the user used a different modifier).
-      }
-
-      if (pasteModifier && ev.key.toLowerCase() === "v") {
-        navigator.clipboard
-          .readText()
-          .then((text) => {
-            if (text) term.paste(text);
-          })
-          .catch((err) => {
-            console.warn("[dashboard clipboard] paste failed:", err.message);
-          });
-        ev.preventDefault();
-        return false;
-      }
-
-      return true;
-    });
-
-    const fit = new FitAddon();
-    fitRef.current = fit;
-    term.loadAddon(fit);
-
-    // Single-scroll-system experiment:
-    // keep browser xterm as a display/input bridge only, and let the inner
-    // Hermes TUI own transcript scrolling.
-    //
-    // In practice, the most reliable path here is NOT terminal mouse-wheel
-    // protocol emulation — that can vary by terminal mode and parser path.
-    // The inner TUI already handles keyboard-driven transcript scrolling
-    // correctly (`Shift+Up` / `Shift+Down`, `PageUp` / `PageDown`), so we
-    // translate browser wheel gestures into those known-good key sequences.
-    term.attachCustomWheelEventHandler((ev) => {
-      if (wsRef.current?.readyState !== WebSocket.OPEN) {
-        return false;
-      }
-
-      const delta = ev.deltaY;
-      if (!delta) {
-        return false;
-      }
-
-      // Shift+Up / Shift+Down: the TUI maps these to line-by-line
-      // transcript scrolling, which feels much closer to wheel behavior
-      // than PageUp/PageDown's half-page jumps.
-      const step = Math.max(1, Math.round(Math.abs(delta) / 50));
-      const seq = delta > 0 ? "\x1b[1;2B" : "\x1b[1;2A";
-
-      for (let i = 0; i < step; i++) {
-        wsRef.current.send(seq);
-      }
-
-      ev.preventDefault();
-      ev.stopPropagation();
-      return false;
-    });
-
-    const unicode11 = new Unicode11Addon();
-    term.loadAddon(unicode11);
-    term.unicode.activeVersion = "11";
-
-    term.loadAddon(new WebLinksAddon());
-
-    term.open(host);
-
-    // WebGL draws from a texture atlas sized with device pixels. On phones and
-    // in DevTools device mode that often produces *visually* much larger cells
-    // than `fontSize` suggests — users see "huge" text even at 7–9px settings.
-    // The canvas/DOM renderer tracks `fontSize` faithfully; use it for narrow
-    // hosts.  Wide layouts still get WebGL for crisp box-drawing.
-    const useWebgl = terminalTierWidthPx(host) >= 768;
-    if (useWebgl) {
-      try {
-        const webgl = new WebglAddon();
-        webgl.onContextLoss(() => webgl.dispose());
-        term.loadAddon(webgl);
-      } catch (err) {
-        console.warn(
-          "[hermes-chat] WebGL renderer unavailable; falling back to default",
-          err,
-        );
-      }
-    }
-
-    // Initial fit + resize observer.  fit.fit() reads the container's
-    // current bounding box and resizes the terminal grid to match.
-    //
-    // The subtle bit: the dashboard has CSS transitions on the container
-    // (backdrop fade-in, rounded corners settling as fonts load).  If we
-    // call fit() at mount time, the bounding box we measure is often 1-2
-    // cell widths off from the final size.  ResizeObserver *does* fire
-    // when the container settles, but if the pixel delta happens to be
-    // smaller than one cell's width, fit() computes the same integer
-    // (cols, rows) as before and doesn't emit onResize — so the PTY
-    // never learns the final size.  Users see truncated long lines until
-    // they resize the browser window.
-    //
-    // We force one extra fit + explicit RESIZE send after two animation
-    // frames.  rAF→rAF guarantees one layout commit between the two
-    // callbacks, giving CSS transitions and font metrics time to finalize
-    // before we take the authoritative measurement.
-    let hostSyncRaf = 0;
-    const scheduleHostSync = () => {
-      if (hostSyncRaf) return;
-      hostSyncRaf = requestAnimationFrame(() => {
-        hostSyncRaf = 0;
-        syncTerminalMetrics();
-      });
-    };
-
-    let metricsDebounce: ReturnType<typeof setTimeout> | null = null;
-    const syncTerminalMetrics = () => {
-      // display:none hosts have clientWidth/Height = 0, which fit() turns
-      // into a 1x1 terminal.  Skip entirely while hidden; the visibility
-      // effect below runs another fit as soon as the tab is shown again.
-      if (!host.isConnected || host.clientWidth <= 0 || host.clientHeight <= 0) {
-        return;
-      }
-      const w = terminalTierWidthPx(host);
-      const nextSize = terminalFontSizeForWidth(w);
-      const nextLh = terminalLineHeightForWidth(w);
-      const fontChanged =
-        term.options.fontSize !== nextSize ||
-        term.options.lineHeight !== nextLh;
-      if (fontChanged) {
-        term.options.fontSize = nextSize;
-        term.options.lineHeight = nextLh;
-      }
-      try {
-        fit.fit();
-      } catch {
-        return;
-      }
-      if (fontChanged && term.rows > 0) {
-        try {
-          term.refresh(0, term.rows - 1);
-        } catch {
-          /* ignore */
-        }
-      }
-      if (
-        fontChanged &&
-        wsRef.current &&
-        wsRef.current.readyState === WebSocket.OPEN
-      ) {
-        wsRef.current.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
-      }
-    };
-    syncMetricsRef.current = syncTerminalMetrics;
-
-    const scheduleSyncTerminalMetrics = () => {
-      if (metricsDebounce) clearTimeout(metricsDebounce);
-      metricsDebounce = setTimeout(() => {
-        metricsDebounce = null;
-        syncTerminalMetrics();
-      }, 60);
-    };
-
-    const ro = new ResizeObserver(() => scheduleHostSync());
-    ro.observe(host);
-
-    window.addEventListener("resize", scheduleSyncTerminalMetrics);
-    window.visualViewport?.addEventListener("resize", scheduleSyncTerminalMetrics);
-    scheduleHostSync();
-    requestAnimationFrame(() => scheduleHostSync());
-
-    // Double-rAF authoritative fit.  On the second frame the layout has
-    // committed at least once since mount; fit.fit() then reads the
-    // stable container size.  We always send a RESIZE escape afterwards
-    // (even if fit's cols/rows didn't change, so the PTY has the same
-    // dims registered as our JS state — prevents a drift where Ink
-    // thinks the terminal is one col bigger than what's on screen).
-    let settleRaf1 = 0;
-    let settleRaf2 = 0;
-    settleRaf1 = requestAnimationFrame(() => {
-      settleRaf1 = 0;
-      settleRaf2 = requestAnimationFrame(() => {
-        settleRaf2 = 0;
-        syncTerminalMetrics();
-      });
-    });
-
-    // WebSocket
-    const url = buildWsUrl(token, resumeParam, channel);
-    const ws = new WebSocket(url);
-    ws.binaryType = "arraybuffer";
-    wsRef.current = ws;
-    // Suppress banner/terminal side-effects when cleanup() calls `ws.close()`
-    // (React StrictMode remount, route change) so we never write to a
-    // disposed xterm or setState on an unmounted tree.
-    let unmounting = false;
-
-    ws.onopen = () => {
-      setBanner(null);
-      // Send the initial RESIZE immediately so Ink has *a* size to lay
-      // out against on its first paint.  The double-rAF block above will
-      // follow up with the authoritative measurement — at worst Ink
-      // reflows once after the PTY boots, which is imperceptible.
-      ws.send(`\x1b[RESIZE:${term.cols};${term.rows}]`);
-    };
-
-    ws.onmessage = (ev) => {
-      if (typeof ev.data === "string") {
-        term.write(ev.data);
-      } else {
-        term.write(new Uint8Array(ev.data as ArrayBuffer));
+    const activeToolsArr = Array.from(activeTools.values());
+    const hasActiveTools = activeToolsArr.length > 0;
+    const hasTodos = sidebarTodos.length > 0;
+    const hasReasoning = reasoning.length > 0;
+    const visibleHistory = toolHistoryExpanded ? toolHistory : toolHistory.slice(0, 4);
+    const visibleFeed = activityFeed.slice(0, 10);
+    const statusIcon = (s: SidebarTodo["status"]) => {
+      switch (s) {
+        case "completed":
+          return <CheckCircle2 className="h-3.5 w-3.5 text-success" />;
+        case "in_progress":
+          return <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />;
+        case "cancelled":
+          return <X className="h-3.5 w-3.5 text-destructive" />;
+        default:
+          return <div className="h-3.5 w-3.5 rounded-full border-2 border-muted-foreground/40" />;
       }
     };
 
-    ws.onclose = (ev) => {
-      wsRef.current = null;
-      if (unmounting) {
-        return;
-      }
-      if (ev.code === 4401) {
-        setBanner("Auth failed. Reload the page to refresh the session token.");
-        return;
-      }
-      if (ev.code === 4403) {
-        setBanner("Chat is only reachable from localhost.");
-        return;
-      }
-      if (ev.code === 1011) {
-        // Server already wrote an ANSI error frame.
-        return;
-      }
-      term.write("\r\n\x1b[90m[session ended]\x1b[0m\r\n");
-    };
-
-    // Keystrokes → PTY.
-    //
-    // IMPORTANT:
-    // The embedded web chat has occasionally surfaced stray letters/digits
-    // in the input line after a turn completes. The most likely culprit is
-    // browser-side terminal control traffic being forwarded back into the
-    // PTY as if it were user text. SGR mouse tracking is the highest-risk
-    // path here: xterm.js emits raw CSI reports (`\x1b[<...`) that look like
-    // ordinary bytes to the backend.
-    //
-    // For the browser embed we prefer input stability over terminal-style
-    // mouse reporting, so we drop SGR mouse reports entirely instead of
-    // forwarding them into Hermes. Keyboard input, paste, and resize still
-    // behave normally.
-    // eslint-disable-next-line no-control-regex -- intentional ESC byte in xterm SGR mouse report parser
-    const SGR_MOUSE_RE = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])$/;
-    const onDataDisposable = term.onData((data) => {
-      if (ws.readyState !== WebSocket.OPEN) return;
-
-      if (SGR_MOUSE_RE.test(data)) {
-        return;
-      }
-
-      ws.send(data);
-    });
-
-    const onResizeDisposable = term.onResize(({ cols, rows }) => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(`\x1b[RESIZE:${cols};${rows}]`);
-      }
-    });
-
-    term.focus();
-
-    return () => {
-      unmounting = true;
-      syncMetricsRef.current = null;
-      onDataDisposable.dispose();
-      onResizeDisposable.dispose();
-      if (metricsDebounce) clearTimeout(metricsDebounce);
-      window.removeEventListener("resize", scheduleSyncTerminalMetrics);
-      window.visualViewport?.removeEventListener(
-        "resize",
-        scheduleSyncTerminalMetrics,
-      );
-      ro.disconnect();
-      if (hostSyncRaf) cancelAnimationFrame(hostSyncRaf);
-      if (settleRaf1) cancelAnimationFrame(settleRaf1);
-      if (settleRaf2) cancelAnimationFrame(settleRaf2);
-      ws.close();
-      wsRef.current = null;
-      term.dispose();
-      termRef.current = null;
-      fitRef.current = null;
-      if (copyResetRef.current) {
-        clearTimeout(copyResetRef.current);
-        copyResetRef.current = null;
-      }
-    };
-  }, [channel, resumeParam]);
-
-  // When the user returns to the chat tab (isActive: false → true), the
-  // terminal host just transitioned from display:none to display:flex.
-  // ResizeObserver won't fire on that kind of style-driven box change —
-  // xterm thinks its grid is still whatever it was when the tab was
-  // hidden (or 0×0, if it was hidden before first fit).  Force a refit
-  // after two animation frames so layout has committed.
-  //
-  // Focus handling: we only steal focus back into the terminal when
-  // nothing else inside ChatPage was holding it (typically the first
-  // activation after mount, where document.activeElement is <body>; or
-  // a return after the user had been typing in the terminal, where
-  // focus was already on the xterm textarea before the tab got hidden
-  // and has since fallen back to <body>).  If the user had clicked
-  // into the sidebar (model picker, tool-call entry) before switching
-  // tabs, we must not yank focus away from wherever they left it when
-  // they come back — that's a surprise and an a11y foot-gun.
-  useEffect(() => {
-    if (!isActive) return;
-    let raf1 = 0;
-    let raf2 = 0;
-    raf1 = requestAnimationFrame(() => {
-      raf1 = 0;
-      raf2 = requestAnimationFrame(() => {
-        raf2 = 0;
-        syncMetricsRef.current?.();
-        const host = hostRef.current;
-        const active = typeof document !== "undefined"
-          ? document.activeElement
-          : null;
-        const focusIsElsewhereInChatPage =
-          active !== null &&
-          active !== document.body &&
-          host !== null &&
-          !host.contains(active);
-        if (!focusIsElsewhereInChatPage) {
-          termRef.current?.focus();
-        }
-      });
-    });
-    return () => {
-      if (raf1) cancelAnimationFrame(raf1);
-      if (raf2) cancelAnimationFrame(raf2);
-    };
-  }, [isActive]);
-
-  // Layout:
-  //   outer flex column — sits inside the dashboard's content area
-  //   row split — terminal pane (flex-1) + sidebar (fixed width, lg+)
-  //   terminal wrapper — rounded, dark, padded — the "terminal window"
-  //   floating copy button — bottom-right corner, transparent with a
-  //     subtle border; stays out of the way until hovered.  Sends
-  //     `/copy\n` to Ink, which emits OSC 52 → our clipboard handler.
-  //   sidebar — ChatSidebar opens its own JSON-RPC sidecar; renders
-  //     model badge, tool-call list, model picker. Best-effort: if the
-  //     sidecar fails to connect the terminal pane keeps working.
-  //
-  // `normal-case` opts out of the dashboard's global `uppercase` rule on
-  // the root `<div>` in App.tsx — terminal output must preserve case.
-  //
-  // Mobile model/tools sheet is portaled to `document.body` so it stacks
-  // above the app sidebar (`z-50`) and mobile chrome (`z-40`).  The main
-  // dashboard column uses `relative z-2`, which traps `position:fixed`
-  // descendants below those layers (see Toast.tsx).
-  const mobileModelToolsPortal =
-    isActive &&
-    narrow &&
-    portalRoot &&
-    createPortal(
+    return createPortal(
       <>
-        {mobilePanelOpen && (
-          <Button
-            ghost
-            aria-label={t.app.closeModelTools}
-            onClick={closeMobilePanel}
-            className={cn(
-              "fixed inset-0 z-[55] p-0 block",
-              "bg-black/60 backdrop-blur-sm",
-            )}
-          />
-        )}
-
-        <div
-          id="chat-side-panel"
-          role="complementary"
-          aria-label={modelToolsLabel}
+        <button
+          aria-label="Fechar sidebar"
+          onClick={() => {
+            setSidebarOpen(false);
+            try {
+              window.localStorage.setItem(SIDEBAR_STORAGE_KEY, "false");
+            } catch {
+              // non-critical
+            }
+          }}
+          className="fixed inset-0 z-[55] block bg-background-base/55 backdrop-blur-sm"
+        />
+        <aside
           className={cn(
-            "font-mondwest fixed top-0 right-0 z-[60] flex h-dvh max-h-dvh w-64 min-w-0 flex-col antialiased",
-            "border-l border-current/20 text-midground",
-            "bg-background-base/95 backdrop-blur-sm",
-            "transition-transform duration-200 ease-out",
-            "[background:var(--component-sidebar-background)]",
-            "[clip-path:var(--component-sidebar-clip-path)]",
-            "[border-image:var(--component-sidebar-border-image)]",
-            mobilePanelOpen
-              ? "translate-x-0"
-              : "pointer-events-none translate-x-full",
+            "fixed right-0 top-0 z-[60] flex h-dvh w-[min(22rem,calc(100vw-2rem))] flex-col",
+            "border-l border-border bg-card text-card-foreground shadow-[0_20px_48px_rgba(10,18,42,0.16)]",
           )}
         >
-          <div
-            className={cn(
-              "flex h-14 shrink-0 items-center justify-between gap-2 border-b border-current/20 px-5",
-            )}
-          >
-            <Typography
-              className="font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground"
-              style={{ mixBlendMode: "plus-lighter" }}
-            >
-              {t.app.modelToolsSheetTitle}
-              <br />
-              {t.app.modelToolsSheetSubtitle}
-            </Typography>
-
+          {/* Header */}
+          <div className="flex h-14 shrink-0 items-center justify-between border-b border-border px-4">
+            <div className="flex items-center gap-2 text-[0.9rem] font-bold">
+              <PanelRight className="h-4 w-4 text-primary" />
+              Atividade
+            </div>
             <Button
               ghost
               size="icon"
-              onClick={closeMobilePanel}
-              aria-label={t.app.closeModelTools}
-              className="text-midground/70 hover:text-midground"
+              onClick={() => {
+                setSidebarOpen(false);
+                try {
+                  window.localStorage.setItem(SIDEBAR_STORAGE_KEY, "false");
+                } catch {
+                  // non-critical
+                }
+              }}
+              aria-label="Fechar sidebar"
             >
-              <X />
+              <X className="h-4 w-4" />
             </Button>
           </div>
 
-          <div
-            className={cn(
-              "min-h-0 flex-1 overflow-y-auto overflow-x-hidden",
-              "border-t border-current/10",
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-4">
+            {/* Progress Tracker */}
+            {hasTodos && (
+              <div className="rounded-[14px] border border-border bg-secondary p-3">
+                <div className="flex items-center gap-2 text-[0.72rem] font-bold text-muted-foreground">
+                  <ListChecks className="h-3.5 w-3.5" />
+                  Progresso
+                </div>
+                {todoProgress && (
+                  <div className="mt-2">
+                    <div className="flex items-center justify-between text-[0.7rem] text-muted-foreground">
+                      <span>
+                        {todoProgress.done}/{todoProgress.total}
+                      </span>
+                      <span>{todoProgress.pct}%</span>
+                    </div>
+                    <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-card">
+                      <div
+                        className="h-full rounded-full bg-primary transition-all duration-300"
+                        style={{ width: `${todoProgress.pct}%` }}
+                      />
+                    </div>
+                  </div>
+                )}
+                <div className="mt-2 space-y-0.5">
+                  {sidebarTodos.slice(0, 15).map((t) => (
+                    <div key={t.id} className="flex items-center gap-2 py-0.5">
+                      {statusIcon(t.status)}
+                      <span
+                        className={cn(
+                          "truncate text-[0.73rem]",
+                          t.status === "completed" || t.status === "cancelled"
+                            ? "text-muted-foreground line-through"
+                            : "text-foreground",
+                        )}
+                      >
+                        {t.content}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
-          >
-            <ChatSidebar channel={channel} />
+
+            {/* Active Tools */}
+            {hasActiveTools && (
+              <div className="rounded-[14px] border border-border bg-secondary p-3">
+                <div className="flex items-center gap-2 text-[0.72rem] font-bold text-muted-foreground">
+                  <Wrench className="h-3.5 w-3.5" />
+                  Ferramentas ativas
+                </div>
+                <div className="mt-2 space-y-2">
+                  {activeToolsArr.map((tool) => (
+                    <div
+                      key={tool.tool_id}
+                      className="flex items-start gap-2 rounded-[10px] border border-border/60 bg-card p-2"
+                    >
+                      <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-primary" />
+                      <div className="min-w-0">
+                        <div className="truncate text-[0.76rem] font-semibold text-foreground">
+                          {tool.name}
+                        </div>
+                        {tool.context && (
+                          <div className="mt-0.5 truncate text-[0.68rem] text-muted-foreground">
+                            {tool.context}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Reasoning Pane */}
+            {hasReasoning && (
+              <div className="rounded-[14px] border border-border bg-secondary p-3">
+                <button
+                  onClick={() => setReasoningExpanded(!reasoningExpanded)}
+                  className="flex w-full items-center gap-2 text-[0.72rem] font-bold text-muted-foreground hover:text-foreground"
+                >
+                  <Brain className="h-3.5 w-3.5" />
+                  Raciocínio
+                  {reasoningStreaming && (
+                    <Loader2 className="h-3 w-3 animate-spin text-primary" />
+                  )}
+                  <span className="ml-auto">
+                    {reasoningExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                </button>
+                {reasoningExpanded && (
+                  <div className="mt-2 whitespace-pre-wrap break-words text-[0.72rem] leading-relaxed text-muted-foreground">
+                    {reasoning.slice(0, 3000)}
+                    {reasoning.length > 3000 && (
+                      <span className="text-muted-foreground/50"> ...</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tool History */}
+            {toolHistory.length > 0 && (
+              <div className="rounded-[14px] border border-border bg-secondary p-3">
+                <button
+                  onClick={() => setToolHistoryExpanded(!toolHistoryExpanded)}
+                  className="flex w-full items-center gap-2 text-[0.72rem] font-bold text-muted-foreground hover:text-foreground"
+                >
+                  <Wrench className="h-3.5 w-3.5" />
+                  Histórico ({toolHistory.length})
+                  <span className="ml-auto">
+                    {toolHistoryExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </span>
+                </button>
+                <div className="mt-2 space-y-1.5">
+                  {visibleHistory.map((t) => (
+                    <div
+                      key={t.tool_id}
+                      className="flex items-center gap-2 rounded-[8px] px-2 py-1 text-[0.7rem]"
+                    >
+                      <CheckCircle2 className="h-3 w-3 shrink-0 text-success" />
+                      <span className="font-semibold text-foreground">
+                        {t.name}
+                      </span>
+                      {t.duration_s != null && (
+                        <span className="text-muted-foreground">
+                          {t.duration_s < 1
+                            ? `${Math.round(t.duration_s * 1000)}ms`
+                            : `${t.duration_s.toFixed(1)}s`}
+                        </span>
+                      )}
+                      {t.summary && (
+                        <span className="truncate text-muted-foreground">
+                          — {t.summary}
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                  {!toolHistoryExpanded && toolHistory.length > 4 && (
+                    <div className="text-[0.68rem] text-muted-foreground px-2">
+                      +{toolHistory.length - 4} mais...
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Activity Feed */}
+            {visibleFeed.length > 0 && (
+              <div className="rounded-[14px] border border-border bg-secondary p-3">
+                <div className="flex items-center gap-2 text-[0.72rem] font-bold text-muted-foreground">
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Atividade
+                </div>
+                <div className="mt-2 space-y-1">
+                  {visibleFeed.map((a) => (
+                    <div
+                      key={a.id}
+                      className="truncate rounded-[6px] px-2 py-1 text-[0.68rem] text-muted-foreground"
+                    >
+                      {a.text}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Model Info (always show) */}
+            <div className="mt-auto rounded-[14px] border border-border bg-secondary p-3">
+              <div className="text-[0.72rem] font-bold text-muted-foreground">modelo</div>
+              <div className="mt-1 text-[0.82rem] font-semibold text-foreground">
+                {compactModelName(info.model)}
+              </div>
+              {info.provider && (
+                <div className="mt-0.5 text-[0.68rem] text-muted-foreground">{info.provider}</div>
+              )}
+            </div>
           </div>
-        </div>
+        </aside>
       </>,
       portalRoot,
     );
+  }, [
+    sidebarOpen,
+    portalRoot,
+    activeTools,
+    toolHistory,
+    sidebarTodos,
+    reasoning,
+    reasoningStreaming,
+    activityFeed,
+    toolHistoryExpanded,
+    reasoningExpanded,
+    info.model,
+    info.provider,
+    todoProgress,
+    setToolHistoryExpanded,
+    setReasoningExpanded,
+    setSidebarOpen,
+  ]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-2 normal-case">
+    <div className="flex min-h-0 flex-1 flex-col normal-case">
       <PluginSlot name="chat:top" />
-      {mobileModelToolsPortal}
+      {sidebar}
 
-      {banner && (
-        <div className="border border-warning/50 bg-warning/10 text-warning px-3 py-2 text-xs tracking-wide">
-          {banner}
-        </div>
-      )}
-
-      <div className="flex min-h-0 flex-1 flex-col gap-2 lg:flex-row lg:gap-3">
-        <div
-          className={cn(
-            "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg",
-            "p-2 sm:p-3",
-          )}
-          style={{
-            backgroundColor: TERMINAL_THEME.background,
-            boxShadow: "0 8px 32px rgba(0, 0, 0, 0.4)",
-          }}
-        >
-          <div
-            ref={hostRef}
-            className="hermes-chat-xterm-host min-h-0 min-w-0 flex-1"
-          />
-
-          <Button
-            ghost
-            onClick={handleCopyLast}
-            title="Copy last assistant response as raw markdown"
-            aria-label="Copy last assistant response"
-            className={cn(
-              "absolute z-10",
-              "rounded border border-current/30",
-              "bg-black/20 backdrop-blur-sm",
-              "opacity-60 hover:opacity-100 hover:border-current/60",
-              "transition-opacity duration-150 normal-case font-normal tracking-normal",
-              "bottom-2 right-2 px-2 py-1 text-[0.65rem] sm:bottom-3 sm:right-3 sm:px-2.5 sm:py-1.5 sm:text-xs",
-              "lg:bottom-4 lg:right-4",
-            )}
-            style={{ color: TERMINAL_THEME.foreground }}
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <Copy className="h-3 w-3 shrink-0" />
-              <span className="hidden min-[400px]:inline tracking-wide">
-                {copyState === "copied" ? "copied" : "copy last response"}
-              </span>
-            </span>
-          </Button>
-        </div>
-
-        {!narrow && (
-          <div
-            id="chat-side-panel"
-            role="complementary"
-            aria-label={modelToolsLabel}
-            className="flex min-h-0 shrink-0 flex-col overflow-hidden lg:h-full lg:w-80"
-          >
-            <div className="min-h-0 flex-1 overflow-hidden">
-              <ChatSidebar channel={channel} />
+      <section
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[14px] border border-border bg-card shadow-[0_12px_28px_rgba(10,18,42,0.08)]"
+      >
+        {dragActive && (
+          <div className="pointer-events-none absolute inset-3 z-20 grid place-items-center rounded-[14px] border-2 border-dashed border-primary/60 bg-primary/10 text-primary shadow-[0_18px_42px_rgba(10,18,42,0.16)] backdrop-blur-sm">
+            <div className="flex flex-col items-center gap-2 rounded-[12px] bg-card/90 px-5 py-4 text-center shadow-sm">
+              <Paperclip className="h-5 w-5" />
+              <div className="text-[0.9rem] font-semibold">Solte para anexar</div>
+              <div className="text-[0.74rem] text-muted-foreground">
+                imagens, audios e arquivos
+              </div>
             </div>
           </div>
         )}
-      </div>
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border px-3 sm:px-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-primary text-[0.9rem] font-bold text-primary-foreground">
+              H
+            </div>
+            <div className="min-w-0">
+              <div className="truncate text-[0.95rem] font-bold text-foreground">Hermes</div>
+              <div className="truncate text-[0.75rem] text-muted-foreground">{compactModelName(info.model)}</div>
+            </div>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <Badge tone={STATE_TONE[state]}>{STATE_LABEL[state]}</Badge>
+            <Button
+              ghost
+              size="icon"
+              onClick={startNewSession}
+              disabled={state !== "open" || busy}
+              aria-label="Nova sessao"
+              title="Nova sessao"
+              className="rounded-full border border-border text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50"
+            >
+              <Plus className="h-4 w-4" />
+            </Button>
+            <Button
+              ghost
+              size="icon"
+              onClick={() => {
+                const next = !sidebarOpen;
+                setSidebarOpen(next);
+                try {
+                  window.localStorage.setItem(SIDEBAR_STORAGE_KEY, String(next));
+                } catch {
+                  // non-critical
+                }
+              }}
+              aria-label={sidebarOpen ? "Fechar atividade" : "Abrir atividade"}
+              title={sidebarOpen ? "Fechar atividade" : "Abrir atividade"}
+              className={cn(
+                "rounded-full border border-border text-muted-foreground hover:bg-secondary hover:text-foreground",
+                sidebarOpen && "bg-primary/10 text-primary border-primary/30",
+              )}
+            >
+              <PanelRight className="h-4 w-4" />
+            </Button>
+          </div>
+        </header>
+
+        {banner && (
+          <div className="mx-3 mt-3 flex items-start gap-2 rounded-[12px] border border-destructive/30 bg-destructive/10 px-3 py-2 text-[0.82rem] text-destructive sm:mx-4">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+            <div>{banner}</div>
+          </div>
+        )}
+
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-5">
+          {welcome && (
+            <div className="mx-auto flex max-w-md flex-col items-center justify-center py-16 text-center">
+              <div className="grid h-12 w-12 place-items-center rounded-full bg-accent text-accent-foreground">
+                <Sparkles className="h-5 w-5" />
+              </div>
+              <div className="mt-4 text-[0.9rem] leading-relaxed text-muted-foreground">{welcome}</div>
+            </div>
+          )}
+
+          <div className="mx-auto flex w-full max-w-3xl flex-col gap-3">
+            {visibleMessages.map((message) => (
+              <MessageBubble key={message.id} message={message} />
+            ))}
+          </div>
+        </div>
+
+        <form onSubmit={handleSubmit} className="shrink-0 border-t border-border bg-card px-3 py-3 sm:px-5">
+          <input
+            ref={fileInputRef}
+            type="file"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              handleAttachmentSelect(event.target.files);
+              event.target.value = "";
+            }}
+          />
+          {pendingAttachments.length > 0 && (
+            <div className="mx-auto mb-2 flex max-w-3xl flex-wrap gap-2">
+              {pendingAttachments.map((attachment) => (
+                <PendingAttachmentPill
+                  key={attachment.id}
+                  attachment={attachment}
+                  onRemove={() => removePendingAttachment(attachment.id)}
+                />
+              ))}
+            </div>
+          )}
+          <div className="mx-auto flex max-w-3xl items-end gap-2 rounded-[22px] border border-border bg-secondary p-1.5 shadow-[0_4px_14px_rgba(10,18,42,0.06)]">
+            <Button
+              type="button"
+              ghost
+              size="icon"
+              disabled={state !== "open"}
+              onClick={() => fileInputRef.current?.click()}
+              aria-label="Anexar imagem, audio ou arquivo"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
+            >
+              <Paperclip className="h-4 w-4" />
+            </Button>
+            <textarea
+              ref={inputRef}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={onComposerKeyDown}
+              rows={1}
+              disabled={state !== "open"}
+              placeholder={pendingClarifyId ? "Responda aqui..." : "Mensagem..."}
+              className={cn(
+                "max-h-32 min-h-10 flex-1 resize-none bg-transparent px-3 py-2",
+                "text-[0.92rem] leading-6 text-foreground outline-none placeholder:text-muted-foreground",
+                "disabled:cursor-not-allowed disabled:opacity-60",
+              )}
+            />
+            <Button
+              type="button"
+              size="icon"
+              onClick={handleInterrupt}
+              disabled={!canInterrupt}
+              aria-label="Interromper"
+              title="Interromper"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full border border-border bg-card p-0 text-muted-foreground hover:border-destructive/30 hover:bg-destructive/10 hover:text-destructive disabled:opacity-45"
+            >
+              <Square className="m-0 h-4 w-4" />
+            </Button>
+            <Button
+              type="submit"
+              size="icon"
+              disabled={!canSubmit}
+              aria-label="Enviar"
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary p-0 text-primary-foreground hover:bg-primary/90 [&>svg]:shrink-0"
+            >
+              {(busy && !pendingClarifyId) || hasUploadingAttachments ? (
+                <Loader2 className="m-0 h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="m-0 h-4 w-4 translate-x-[1px]" />
+              )}
+            </Button>
+          </div>
+        </form>
+      </section>
+
       <PluginSlot name="chat:bottom" />
+    </div>
+  );
+}
+
+function MessageBubble({ message }: { message: ChatMessage }) {
+  if (message.role === "system" || message.role === "tool") {
+    return (
+      <div className="flex justify-center">
+        <div className="max-w-[85%] rounded-[12px] border border-border bg-secondary px-3 py-2 text-[0.78rem] leading-relaxed text-muted-foreground">
+          {message.role === "tool" && (
+            <span className="mr-1 inline-flex align-middle text-success">
+              <CheckCircle2 className="h-3 w-3" />
+            </span>
+          )}
+          <span className="whitespace-pre-wrap">{message.text}</span>
+        </div>
+      </div>
+    );
+  }
+
+  const user = message.role === "user";
+  return (
+    <div className={cn("flex w-full", user ? "justify-end" : "justify-start")}>
+      <div
+        className={cn(
+          "max-w-[82%] rounded-[14px] px-4 py-2.5 text-[0.92rem] leading-relaxed shadow-sm",
+          user
+            ? "rounded-br-[6px] bg-primary text-primary-foreground"
+            : "rounded-bl-[6px] border border-border bg-card text-card-foreground",
+        )}
+      >
+        {message.attachments?.length ? (
+          <div className={cn("mb-2 grid gap-2", message.text ? "" : "mb-0")}>
+            {message.attachments.map((attachment) => (
+              <AttachmentPreview key={attachment.id} attachment={attachment} inUserBubble={user} />
+            ))}
+          </div>
+        ) : null}
+        {user ? (
+          message.text ? <div className="whitespace-pre-wrap">{message.text}</div> : null
+        ) : message.text ? (
+          <Markdown content={message.text} streaming={message.streaming} />
+        ) : (
+          <div className="flex items-center gap-2 text-muted-foreground">
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            <span>digitando...</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function AttachmentGlyph({ kind, className }: { kind: AttachmentKind; className?: string }) {
+  if (kind === "image") return <ImageIcon className={className} />;
+  if (kind === "audio") return <Music2 className={className} />;
+  return <FileText className={className} />;
+}
+
+function PendingAttachmentPill({
+  attachment,
+  onRemove,
+}: {
+  attachment: ChatAttachment;
+  onRemove: () => void;
+}) {
+  const uploading = attachment.status === "uploading";
+  const failed = attachment.status === "error";
+
+  return (
+    <div
+      className={cn(
+        "flex max-w-full items-center gap-2 rounded-[12px] border bg-secondary px-2 py-1.5 text-[0.76rem]",
+        failed ? "border-destructive/30 text-destructive" : "border-border text-foreground",
+      )}
+    >
+      {attachment.kind === "image" && attachment.objectUrl ? (
+        <img src={attachment.objectUrl} alt="" className="h-8 w-8 rounded-[8px] object-cover" />
+      ) : (
+        <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[8px] bg-card text-muted-foreground">
+          <AttachmentGlyph kind={attachment.kind} className="h-4 w-4" />
+        </span>
+      )}
+      <span className="min-w-0">
+        <span className="block truncate font-semibold">{attachment.name}</span>
+        <span className="block truncate text-muted-foreground">
+          {uploading ? "enviando..." : failed ? attachment.error || "erro no upload" : formatBytes(attachment.size)}
+        </span>
+      </span>
+      {uploading && <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />}
+      <Button
+        type="button"
+        ghost
+        size="icon"
+        onClick={onRemove}
+        aria-label={`Remover ${attachment.name}`}
+        className="h-7 w-7 shrink-0 rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
+      >
+        <X className="h-3.5 w-3.5" />
+      </Button>
+    </div>
+  );
+}
+
+function AttachmentPreview({
+  attachment,
+  inUserBubble,
+}: {
+  attachment: ChatAttachment;
+  inUserBubble: boolean;
+}) {
+  const subtle = inUserBubble
+    ? "border-primary-foreground/25 bg-primary-foreground/10 text-primary-foreground"
+    : "border-border bg-secondary text-foreground";
+  const muted = inUserBubble ? "text-primary-foreground/75" : "text-muted-foreground";
+
+  if (attachment.kind === "image" && attachment.objectUrl) {
+    return (
+      <figure className={cn("overflow-hidden rounded-[12px] border", subtle)}>
+        <img src={attachment.objectUrl} alt={attachment.name} className="max-h-64 w-full object-cover" />
+        <figcaption className={cn("flex items-center gap-2 px-2.5 py-1.5 text-[0.72rem]", muted)}>
+          <ImageIcon className="h-3.5 w-3.5" />
+          <span className="truncate">{attachment.name}</span>
+        </figcaption>
+      </figure>
+    );
+  }
+
+  if (attachment.kind === "audio" && attachment.objectUrl) {
+    return (
+      <div className={cn("rounded-[12px] border p-2", subtle)}>
+        <div className="mb-2 flex items-center gap-2 text-[0.76rem] font-semibold">
+          <Music2 className="h-4 w-4" />
+          <span className="truncate">{attachment.name}</span>
+        </div>
+        <audio controls src={attachment.objectUrl} className="h-9 w-full max-w-[18rem]" />
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn("flex items-center gap-2 rounded-[12px] border px-2.5 py-2", subtle)}>
+      <AttachmentGlyph kind={attachment.kind} className="h-4 w-4 shrink-0" />
+      <span className="min-w-0">
+        <span className="block truncate font-semibold">{attachment.name}</span>
+        <span className={cn("block text-[0.72rem]", muted)}>{formatBytes(attachment.size)}</span>
+      </span>
     </div>
   );
 }

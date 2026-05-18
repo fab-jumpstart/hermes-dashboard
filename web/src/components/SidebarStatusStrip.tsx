@@ -25,15 +25,16 @@ export function SidebarStatusStrip() {
       to="/sessions"
       title={t.app.statusOverview}
       className={cn(
+        "hermes-js-sidebar__status",
         "block text-left",
         "px-5 pb-2 pt-0.5",
         "text-muted-foreground/70",
         "transition-colors hover:text-muted-foreground/90",
-        "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-midground/40",
+        "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
         "focus-visible:ring-inset",
       )}
     >
-      <div className="flex flex-col gap-1 font-mondwest text-[0.55rem] leading-snug tracking-[0.12em]">
+      <div className="flex flex-col gap-1 text-[0.7rem] font-medium leading-snug">
         <p className="break-words">
           <span className="text-muted-foreground/50">{gatewayStatusLabel}</span>{" "}
           <span className={cn("font-medium", gw.tone)}>{gw.label}</span>
