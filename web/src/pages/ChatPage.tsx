@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   ListChecks,
   Loader2,
+  Mic,
   Music2,
   PanelRight,
   Paperclip,
@@ -158,6 +159,34 @@ function formatBytes(bytes: number) {
     unit += 1;
   }
   return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+function formatDuration(ms: number) {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+}
+
+function preferredAudioMimeType() {
+  if (typeof MediaRecorder === "undefined") return "";
+  return (
+    [
+      "audio/webm;codecs=opus",
+      "audio/webm",
+      "audio/mp4",
+      "audio/ogg;codecs=opus",
+      "audio/ogg",
+    ].find((type) => MediaRecorder.isTypeSupported(type)) || ""
+  );
+}
+
+function audioExtension(mimeType: string) {
+  const type = mimeType.toLowerCase();
+  if (type.includes("mp4")) return "m4a";
+  if (type.includes("ogg")) return "ogg";
+  if (type.includes("wav")) return "wav";
+  return "webm";
 }
 
 function fileKind(file: File): AttachmentKind {
@@ -434,6 +463,11 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
+  const recordingChunksRef = useRef<Blob[]>([]);
+  const recordingStartedAtRef = useRef(0);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const currentAssistantRef = useRef<string | null>(null);
   const sessionIdRef = useRef<string | null>(null);
@@ -441,6 +475,8 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const sidebarOpenRef = useRef(false);
   const dragDepthRef = useRef(0);
   const [dragActive, setDragActive] = useState(false);
+  const [recordingState, setRecordingState] = useState<"idle" | "recording" | "processing">("idle");
+  const [recordingDurationMs, setRecordingDurationMs] = useState(0);
   const [portalRoot] = useState<HTMLElement | null>(() =>
     typeof document !== "undefined" ? document.body : null,
   );
@@ -529,6 +565,27 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     return () => {
       for (const url of objectUrls) URL.revokeObjectURL(url);
       objectUrls.clear();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (recordingState !== "recording") return;
+    const timer = window.setInterval(() => {
+      setRecordingDurationMs(Date.now() - recordingStartedAtRef.current);
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [recordingState]);
+
+  useEffect(() => {
+    return () => {
+      const recorder = mediaRecorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        recorder.stop();
+      }
+      recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+      recordingStreamRef.current = null;
     };
   }, []);
 
@@ -900,6 +957,105 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
     [queueAttachments],
   );
 
+  const stopRecordingTracks = useCallback(() => {
+    recordingStreamRef.current?.getTracks().forEach((track) => track.stop());
+    recordingStreamRef.current = null;
+  }, []);
+
+  const finishVoiceRecording = useCallback(
+    (mimeType: string) => {
+      const chunks = recordingChunksRef.current;
+      recordingChunksRef.current = [];
+      mediaRecorderRef.current = null;
+      stopRecordingTracks();
+      setRecordingDurationMs(0);
+      setRecordingState("idle");
+
+      if (!chunks.length) {
+        appendSystem("Nenhum audio foi capturado.");
+        return;
+      }
+
+      const type = mimeType || chunks[0]?.type || "audio/webm";
+      const blob = new Blob(chunks, { type });
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+      const file = new File([blob], `voice-command-${stamp}.${audioExtension(type)}`, {
+        type,
+        lastModified: Date.now(),
+      });
+      queueAttachments([file]);
+    },
+    [appendSystem, queueAttachments, stopRecordingTracks],
+  );
+
+  const startVoiceRecording = useCallback(async () => {
+    if (recordingState !== "idle") return;
+    if (state !== "open") {
+      appendSystem("Conecte o Hermes antes de gravar audio.");
+      return;
+    }
+    if (
+      typeof navigator === "undefined" ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === "undefined"
+    ) {
+      appendSystem("Gravacao de audio indisponivel neste navegador.");
+      return;
+    }
+
+    setRecordingState("processing");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mimeType = preferredAudioMimeType();
+      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+
+      recordingChunksRef.current = [];
+      recordingStreamRef.current = stream;
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data?.size) recordingChunksRef.current.push(event.data);
+      };
+      recorder.onerror = () => {
+        mediaRecorderRef.current = null;
+        recordingChunksRef.current = [];
+        stopRecordingTracks();
+        setRecordingDurationMs(0);
+        setRecordingState("idle");
+        appendSystem("Erro ao gravar audio.");
+      };
+      recorder.onstop = () => finishVoiceRecording(recorder.mimeType || mimeType || "audio/webm");
+
+      recordingStartedAtRef.current = Date.now();
+      setRecordingDurationMs(0);
+      recorder.start();
+      setRecordingState("recording");
+    } catch (err) {
+      mediaRecorderRef.current = null;
+      recordingChunksRef.current = [];
+      stopRecordingTracks();
+      setRecordingDurationMs(0);
+      setRecordingState("idle");
+      const denied =
+        err instanceof DOMException &&
+        (err.name === "NotAllowedError" || err.name === "SecurityError");
+      appendSystem(
+        denied
+          ? "Permissao de microfone negada."
+          : err instanceof Error
+            ? err.message
+            : "Nao consegui iniciar a gravacao.",
+      );
+    }
+  }, [appendSystem, finishVoiceRecording, recordingState, state, stopRecordingTracks]);
+
+  const stopVoiceRecording = useCallback(() => {
+    const recorder = mediaRecorderRef.current;
+    if (!recorder || recorder.state === "inactive") return;
+    setRecordingState("processing");
+    recorder.stop();
+  }, []);
+
   const removePendingAttachment = useCallback((id: string) => {
     setPendingAttachments((prev) => {
       const attachment = prev.find((item) => item.id === id);
@@ -1139,9 +1295,14 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
   const visibleMessages = useMemo(() => dedupeAssistantMessages(messages), [messages]);
   const hasUploadingAttachments = pendingAttachments.some((attachment) => attachment.status === "uploading");
   const hasReadyAttachments = pendingAttachments.some((attachment) => attachment.status === "ready");
+  const isRecording = recordingState === "recording";
+  const recordingProcessing = recordingState === "processing";
+  const recordingDurationLabel = formatDuration(recordingDurationMs);
   const canSubmit =
     state === "open" &&
     !hasUploadingAttachments &&
+    !isRecording &&
+    !recordingProcessing &&
     Boolean(draft.trim() || hasReadyAttachments) &&
     (!busy || Boolean(pendingClarifyId));
   const canInterrupt = state === "open" && Boolean(sessionId) && busy && !pendingClarifyId;
@@ -1535,6 +1696,43 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
               event.target.value = "";
             }}
           />
+          <input
+            ref={audioInputRef}
+            type="file"
+            accept="audio/*,.mp3,.wav,.m4a,.aac,.ogg,.oga,.opus,.flac,.webm"
+            multiple
+            className="hidden"
+            onChange={(event) => {
+              handleAttachmentSelect(event.target.files);
+              event.target.value = "";
+            }}
+          />
+          {(isRecording || recordingProcessing) && (
+            <div className="mx-auto mb-2 flex max-w-3xl items-center justify-between gap-3 rounded-[14px] border border-primary/30 bg-primary/10 px-3 py-2 text-[0.78rem] text-primary">
+              <div className="flex min-w-0 items-center gap-2">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "h-2 w-2 shrink-0 rounded-full bg-primary",
+                    isRecording && "animate-pulse",
+                  )}
+                />
+                <span className="truncate font-semibold">
+                  {isRecording ? `Gravando ${recordingDurationLabel}` : "Preparando audio..."}
+                </span>
+              </div>
+              {isRecording && (
+                <Button
+                  type="button"
+                  ghost
+                  onClick={stopVoiceRecording}
+                  className="h-7 shrink-0 rounded-full px-3 text-[0.72rem] text-primary hover:bg-card"
+                >
+                  Parar
+                </Button>
+              )}
+            </div>
+          )}
           {pendingAttachments.length > 0 && (
             <div className="mx-auto mb-2 flex max-w-3xl flex-wrap gap-2">
               {pendingAttachments.map((attachment) => (
@@ -1557,6 +1755,33 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
               className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
             >
               <Paperclip className="h-4 w-4" />
+            </Button>
+            <Button
+              type="button"
+              ghost
+              size="icon"
+              disabled={state !== "open"}
+              onClick={() => audioInputRef.current?.click()}
+              aria-label="Anexar audio"
+              title="Anexar audio"
+              className="grid h-10 w-10 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground"
+            >
+              <Music2 className="h-4 w-4" />
+            </Button>
+            <Button
+              type="button"
+              ghost
+              size="icon"
+              disabled={state !== "open" || recordingProcessing}
+              onClick={isRecording ? stopVoiceRecording : startVoiceRecording}
+              aria-label={isRecording ? "Parar gravacao" : "Gravar comando de voz"}
+              title={isRecording ? "Parar gravacao" : "Gravar comando de voz"}
+              className={cn(
+                "grid h-10 w-10 shrink-0 place-items-center rounded-full text-muted-foreground hover:bg-card hover:text-foreground",
+                isRecording && "bg-destructive/10 text-destructive hover:bg-destructive/10 hover:text-destructive",
+              )}
+            >
+              {isRecording ? <Square className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
             </Button>
             <textarea
               ref={inputRef}
